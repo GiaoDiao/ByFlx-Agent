@@ -1,0 +1,1027 @@
+package wsclient
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	mrand "math/rand/v2"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"fluxnet/agent/internal/identity"
+	"fluxnet/agent/internal/quota"
+	"fluxnet/agent/internal/transport"
+	"fluxnet/agent/internal/updater"
+	"fluxnet/pkg/protocol"
+
+	"github.com/coder/websocket"
+)
+
+const (
+	pendingReceiptsFilename = "pending_receipts.json"
+
+	defaultReconnectBaseDelay = 1 * time.Second
+	defaultReconnectMaxDelay  = 30 * time.Second
+	defaultReconnectMinFloor  = 500 * time.Millisecond
+	stableSessionResetWindow  = 30 * time.Second
+
+	defaultWSPingInterval     = 25 * time.Second
+	defaultWSPingTimeout      = 10 * time.Second
+	defaultWSReadTimeout      = 60 * time.Second
+	defaultWSHandshakeTimeout = 20 * time.Second
+)
+
+type Config struct {
+	ServerURL          string
+	FluxToken          string
+	DataDir            string
+	ListenPort         int
+	AdvertisePort      int
+	ListenHost         string
+	AdvertiseHost      string
+	IPStack            string
+	Version            string
+	InstallMode        string
+	RunAsRoot          bool
+	PaceMode           string
+	Timezone           string
+	GeoHint            string
+	GitHubRepo         string
+	CoordPubKeyPin     string
+	CoordProbeIPs      []string
+	AllowRemoteUpgrade bool
+	DevMode            bool
+	LocalLimits        protocol.LocalLimits
+
+	// Optional WS keepalive tuning (zero values use hardened defaults: Ping 25s, Pong timeout 10s, Read timeout 60s).
+	PingInterval     time.Duration
+	PingTimeout      time.Duration
+	ReadTimeout      time.Duration
+	HandshakeTimeout time.Duration
+}
+
+type Client struct {
+	cfg       Config
+	id        *identity.Identity
+	quota     *quota.Guard
+	transport *transport.Engine
+	sendBusy  atomic.Bool
+	recvBusy  atomic.Bool
+	upgrading atomic.Bool
+
+	stateMu        sync.RWMutex
+	listenPort     int
+	advertisePort  int
+	reachability   string
+	lastProbeOK    bool
+	probeError     string
+	portError      string
+	clockSkewSec   int64
+	coordPubHex    string
+	secPolicy      protocol.AgentRuntimeSecurity
+
+	receiptMu       sync.Mutex
+	pendingReceipts map[string]protocol.ReceiptSubmitPayload
+}
+
+func NewClient(cfg Config, id *identity.Identity, q *quota.Guard, tr *transport.Engine) *Client {
+	if cfg.AdvertisePort <= 0 {
+		cfg.AdvertisePort = cfg.ListenPort
+	}
+	if cfg.IPStack == "" {
+		cfg.IPStack = DetectIPStack()
+	}
+	if cfg.InstallMode == "" {
+		cfg.InstallMode = DetectInstallMode()
+	}
+	if cfg.Timezone == "" || cfg.Timezone == "Local" {
+		cfg.Timezone = DetectIANATimezone()
+	}
+	if cfg.PaceMode != "burst" {
+		cfg.PaceMode = "even"
+	}
+	c := &Client{
+		cfg:           cfg,
+		id:            id,
+		quota:         q,
+		transport:     tr,
+		listenPort:    cfg.ListenPort,
+		advertisePort: cfg.AdvertisePort,
+		reachability:  "nat",
+		secPolicy: protocol.AgentRuntimeSecurity{
+			StrictPeerIP:         false,
+			MaxInboundHandshakes: 32,
+			PerIPConnPerMin:      10,
+			HandshakeTimeoutSec:  3,
+			SecretRotateHours:    24,
+			SecretGraceMinutes:   10,
+		},
+		pendingReceipts: make(map[string]protocol.ReceiptSubmitPayload),
+	}
+	if tr != nil {
+		tr.SetDevMode(cfg.DevMode)
+	}
+	c.loadPendingReceipts()
+	return c
+}
+
+func (c *Client) pendingReceiptsPath() string {
+	return filepath.Join(c.cfg.DataDir, pendingReceiptsFilename)
+}
+
+func (c *Client) loadPendingReceipts() {
+	if c.cfg.DataDir == "" {
+		return
+	}
+	raw, err := os.ReadFile(c.pendingReceiptsPath())
+	if err != nil {
+		return
+	}
+	var list []protocol.ReceiptSubmitPayload
+	if json.Unmarshal(raw, &list) == nil {
+		c.receiptMu.Lock()
+		for _, r := range list {
+			if r.TaskID != "" {
+				c.pendingReceipts[r.TaskID] = r
+			}
+		}
+		c.receiptMu.Unlock()
+	}
+}
+
+func (c *Client) persistPendingReceiptsLocked() {
+	if c.cfg.DataDir == "" {
+		return
+	}
+	list := make([]protocol.ReceiptSubmitPayload, 0, len(c.pendingReceipts))
+	for _, r := range c.pendingReceipts {
+		list = append(list, r)
+	}
+	raw, err := json.Marshal(list)
+	if err != nil {
+		return
+	}
+	_ = os.MkdirAll(c.cfg.DataDir, 0o700)
+	tmp, err := os.CreateTemp(c.cfg.DataDir, ".pending-receipts-*")
+	if err != nil {
+		return
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.Write(raw); err == nil {
+		err = tmp.Sync()
+	}
+	if errors.Join(err, tmp.Close()) == nil {
+		_ = os.Rename(tmpName, c.pendingReceiptsPath())
+	}
+}
+
+func (c *Client) enqueuePendingReceipt(payload protocol.ReceiptSubmitPayload) {
+	c.receiptMu.Lock()
+	c.pendingReceipts[payload.TaskID] = payload
+	c.persistPendingReceiptsLocked()
+	c.receiptMu.Unlock()
+}
+
+func (c *Client) ackPendingReceipt(taskID string) {
+	c.receiptMu.Lock()
+	if _, ok := c.pendingReceipts[taskID]; ok {
+		delete(c.pendingReceipts, taskID)
+		c.persistPendingReceiptsLocked()
+	}
+	c.receiptMu.Unlock()
+}
+
+func (c *Client) flushPendingReceipts(ctx context.Context, sendCh chan<- []byte) {
+	c.receiptMu.Lock()
+	list := make([]protocol.ReceiptSubmitPayload, 0, len(c.pendingReceipts))
+	for _, r := range c.pendingReceipts {
+		list = append(list, r)
+	}
+	c.receiptMu.Unlock()
+
+	for _, r := range list {
+		msg, err := protocol.MarshalEnvelope("receipt_submit", r)
+		if err != nil {
+			continue
+		}
+		select {
+		case sendCh <- msg:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+func (c *Client) writeStatus(online bool) {
+	now := time.Now().UTC()
+	state := "disconnected"
+	var lastSeen time.Time
+	if online {
+		state = "connected"
+		lastSeen = now
+	}
+	c.stateMu.RLock()
+	st := StatusSnapshot{
+		NodeID:        c.id.NodeID,
+		Version:       c.cfg.Version,
+		Online:        online,
+		State:         state,
+		Reachability:  c.reachability,
+		ListenPort:    c.listenPort,
+		AdvertisePort: c.advertisePort,
+		IPStack:       c.cfg.IPStack,
+		InstallMode:   c.cfg.InstallMode,
+		RunAsRoot:     c.cfg.RunAsRoot,
+		LastProbeOK:   c.lastProbeOK,
+		ProbeError:    c.probeError,
+		PortError:     c.portError,
+		ClockSkewSec:  c.clockSkewSec,
+		LastSeenAt:    lastSeen,
+	}
+	c.stateMu.RUnlock()
+	WriteStatusSnapshot(c.cfg.DataDir, st)
+}
+
+// calcReconnectBackoff computes Full Jitter exponential backoff: rand[0, min(maxCap, base*2^attempt)] clamped to >= minFloor (HD-P0-17).
+func calcReconnectBackoff(attempt int, base, maxCap, minFloor time.Duration, randInt64N func(int64) int64) time.Duration {
+	if attempt < 0 {
+		attempt = 0
+	}
+	shift := min(attempt, 10)
+	expCap := base << shift
+	if expCap <= 0 || expCap > maxCap {
+		expCap = maxCap
+	}
+	jittered := time.Duration(randInt64N(int64(expCap) + 1))
+	if jittered < minFloor {
+		return minFloor
+	}
+	return jittered
+}
+
+// Run maintains the WSS control connection with Full Jitter exponential backoff, halting permanently on 403/401/pin-mismatch.
+func (c *Client) Run(ctx context.Context) error {
+	if err := ValidateControlServerURL(c.cfg.ServerURL, c.cfg.DevMode); err != nil {
+		return err
+	}
+	token := strings.TrimSpace(c.cfg.FluxToken)
+	if token == "" {
+		return ErrAccessKeyRequired
+	}
+	if err := ValidateAccessKeyFormat(token); err != nil {
+		return err
+	}
+	c.cfg.FluxToken = token
+	attempt := 0
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		fatal, stable, err := c.runOnceWithStability(ctx)
+		c.writeStatus(false)
+		if fatal {
+			return err
+		}
+		if stable {
+			attempt = 0
+		}
+		wait := calcReconnectBackoff(attempt, defaultReconnectBaseDelay, defaultReconnectMaxDelay, defaultReconnectMinFloor, mrand.Int64N)
+		attempt++
+		if err != nil {
+			log.Printf("[agent %s] disconnected: %v (retrying in %s, attempt=%d)", shortID(c.id.NodeID), err, wait.Round(time.Millisecond), attempt)
+		}
+		select {
+		case <-time.After(wait):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func (c *Client) runOnce(ctx context.Context) (fatal bool, err error) {
+	fatal, _, err = c.runOnceWithStability(ctx)
+	return fatal, err
+}
+
+func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable bool, err error) {
+	token := strings.TrimSpace(c.cfg.FluxToken)
+	if token == "" {
+		return true, false, ErrAccessKeyRequired
+	}
+	if err := ValidateAccessKeyFormat(token); err != nil {
+		return true, false, err
+	}
+	c.cfg.FluxToken = token
+
+	// Resolve Coordinator host IPs + explicit probe IPs before connecting so strict_peer_ip admits reachability probes immediately.
+	if ips := ResolveHostIPs(c.cfg.ServerURL); len(ips) > 0 {
+		c.transport.SetCoordinatorIPs(ips...)
+	}
+	if len(c.cfg.CoordProbeIPs) > 0 {
+		c.transport.SetCoordinatorIPs(c.cfg.CoordProbeIPs...)
+	}
+
+	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	conn, _, err := websocket.Dial(dialCtx, c.cfg.ServerURL, nil)
+	cancel()
+	if err != nil {
+		return false, false, err
+	}
+	defer conn.CloseNow()
+	conn.SetReadLimit(1 << 20)
+
+	pingInterval := c.cfg.PingInterval
+	if pingInterval <= 0 {
+		pingInterval = defaultWSPingInterval
+	}
+	pingTimeout := c.cfg.PingTimeout
+	if pingTimeout <= 0 {
+		pingTimeout = defaultWSPingTimeout
+	}
+	readTimeout := c.cfg.ReadTimeout
+	if readTimeout <= 0 {
+		readTimeout = defaultWSReadTimeout
+	}
+	handshakeTimeout := c.cfg.HandshakeTimeout
+	if handshakeTimeout <= 0 {
+		handshakeTimeout = defaultWSHandshakeTimeout
+	}
+
+	sendCh := make(chan []byte, 64)
+	sessCtx, sessCancel := context.WithCancel(ctx)
+	defer sessCancel()
+
+	var (
+		authenticated atomic.Bool
+		authedAtNano  atomic.Int64
+		lastPeerSeen  atomic.Int64
+		keepaliveErr  atomic.Pointer[error]
+	)
+	lastPeerSeen.Store(time.Now().UnixNano())
+
+	isStable := func() bool {
+		ts := authedAtNano.Load()
+		return ts > 0 && time.Since(time.Unix(0, ts)) >= stableSessionResetWindow
+	}
+
+	// Gather §5.1 security & endpoint config for first-connect reporting
+	secBytes, secVer := c.id.CurrentEndpointSecret()
+	spkiHex, bindSigHex, tlsNotAfter, tlsMode := c.id.TLSMeta()
+	allowUp := c.cfg.AllowRemoteUpgrade
+	c.stateMu.RLock()
+	curListen := c.listenPort
+	curAdv := c.advertisePort
+	c.stateMu.RUnlock()
+
+	authRaw, _ := protocol.MarshalEnvelope("auth", protocol.AuthPayload{
+		FluxToken:          c.cfg.FluxToken,
+		KeyChallenge:       true,
+		PublicKey:          c.id.PubKeyHex,
+		ListenPort:         curListen,
+		AdvertisePort:      curAdv,
+		ListenHost:         c.cfg.ListenHost,
+		AdvertiseHost:      c.cfg.AdvertiseHost,
+		IPStack:            c.cfg.IPStack,
+		Version:            c.cfg.Version,
+		OS:                 runtime.GOOS,
+		Arch:               runtime.GOARCH,
+		InstallMode:        c.cfg.InstallMode,
+		RunAsRoot:          c.cfg.RunAsRoot,
+		Capabilities:       []string{protocol.CapDuplex, protocol.CapHashPathV1, protocol.CapSignedUpgradeV1},
+		EndpointSecret:     hex.EncodeToString(secBytes),
+		SecretVersion:      secVer,
+		TLSSPKISHA256:      spkiHex,
+		TLSBindingSig:      bindSigHex,
+		TLSNotAfter:        tlsNotAfter,
+		TLSCertMode:        tlsMode,
+		PaceMode:           c.cfg.PaceMode,
+		AllowRemoteUpgrade: &allowUp,
+		ClientTimeMs:       time.Now().UnixMilli(),
+		Timezone:           c.cfg.Timezone,
+		LocalLimits:        c.cfg.LocalLimits,
+		GeoHint:            c.cfg.GeoHint,
+	})
+	wctx, wcan := context.WithTimeout(sessCtx, 5*time.Second)
+	if err := conn.Write(wctx, websocket.MessageText, authRaw); err != nil {
+		wcan()
+		return false, false, err
+	}
+	wcan()
+
+	// Writer goroutine
+	go func() {
+		defer sessCancel()
+		for {
+			select {
+			case <-sessCtx.Done():
+				return
+			case msg := <-sendCh:
+				wc, can := context.WithTimeout(sessCtx, 5*time.Second)
+				err := conn.Write(wc, websocket.MessageText, msg)
+				can()
+				if err != nil {
+					return
+				}
+			}
+		}
+	}()
+
+	// Native WS Ping/Pong keepalive + read/handshake liveness watchdog (HD-P0-17).
+	// Refreshes status.json ONLY after verified Pong replies from a live Coordinator.
+	go func() {
+		pingTicker := time.NewTicker(pingInterval)
+		defer pingTicker.Stop()
+		readCheckInterval := max(readTimeout/2, 20*time.Millisecond)
+		readTicker := time.NewTicker(readCheckInterval)
+		defer readTicker.Stop()
+		hsTimer := time.NewTimer(handshakeTimeout)
+		defer hsTimer.Stop()
+		for {
+			select {
+			case <-sessCtx.Done():
+				return
+			case <-hsTimer.C:
+				if !authenticated.Load() {
+					e := fmt.Errorf("control-plane auth handshake timeout (%s)", handshakeTimeout)
+					keepaliveErr.Store(&e)
+					sessCancel()
+					_ = conn.CloseNow()
+					return
+				}
+			case <-readTicker.C:
+				if time.Since(time.Unix(0, lastPeerSeen.Load())) > readTimeout {
+					e := fmt.Errorf("ws peer read timeout (%s)", readTimeout)
+					keepaliveErr.Store(&e)
+					sessCancel()
+					_ = conn.CloseNow()
+					return
+				}
+			case <-pingTicker.C:
+				pCtx, pCancel := context.WithTimeout(sessCtx, pingTimeout)
+				pingErr := conn.Ping(pCtx)
+				pCancel()
+				if pingErr != nil {
+					e := fmt.Errorf("ws ping/pong timeout: %w", pingErr)
+					keepaliveErr.Store(&e)
+					sessCancel()
+					_ = conn.CloseNow()
+					return
+				}
+				lastPeerSeen.Store(time.Now().UnixNano())
+				if authenticated.Load() {
+					c.writeStatus(true)
+				}
+			}
+		}
+	}()
+
+	// Heartbeat goroutine (every 15s) — intentionally does NOT refresh status.json so zombie half-open
+	// connections can never masquerade as healthy online nodes (HD-P0-17).
+	go func() {
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-sessCtx.Done():
+				return
+			case <-ticker.C:
+				usedD, usedM, remD, remM, exhausted := c.quota.Snapshot()
+				st := "idle"
+				if exhausted {
+					st = "quota_sleep"
+				} else if c.sendBusy.Load() && c.recvBusy.Load() {
+					st = "busy"
+				}
+				hb, _ := protocol.MarshalEnvelope("heartbeat", protocol.HeartbeatPayload{
+					Status:           st,
+					RemDailyBytes:    remD,
+					RemMonthlyBytes:  remM,
+					UsedDailyBytes:   usedD,
+					UsedMonthlyBytes: usedM,
+				})
+				select {
+				case sendCh <- hb:
+				default:
+				}
+			}
+		}
+	}()
+
+	// Background endpoint_secret rotation + TLS cert rotation/BYOC reload (§4.2, §4.7.4, §4.7.5)
+	go c.maintenanceLoop(sessCtx, sendCh)
+
+	// Read loop
+	var lastStatusWrite time.Time
+	for {
+		_, data, err := conn.Read(sessCtx)
+		if err != nil {
+			if ke := keepaliveErr.Load(); ke != nil {
+				return false, isStable(), *ke
+			}
+			return false, isStable(), err
+		}
+		now := time.Now()
+		lastPeerSeen.Store(now.UnixNano())
+		if authenticated.Load() && now.Sub(lastStatusWrite) >= 15*time.Second {
+			lastStatusWrite = now
+			c.writeStatus(true)
+		}
+		var env struct {
+			Type                string          `json:"type"`
+			Payload             json.RawMessage `json:"payload"`
+			CoordinatorProbeIPs []string        `json:"coordinator_probe_ips,omitempty"`
+			CoordinatorPub      string          `json:"coordinator_pub,omitempty"`
+			CoordinatorPubPrev  string          `json:"coordinator_pub_prev,omitempty"`
+			CoordKeyRotateSig   string          `json:"coord_key_rotate_sig,omitempty"`
+		}
+		if err := json.Unmarshal(data, &env); err != nil {
+			continue
+		}
+
+		switch env.Type {
+		case "auth_challenge":
+			var challenge string
+			probeIPs := append([]string(nil), env.CoordinatorProbeIPs...)
+			if err := json.Unmarshal(env.Payload, &challenge); err != nil {
+				var obj protocol.AuthChallengePayload
+				if err2 := json.Unmarshal(env.Payload, &obj); err2 != nil {
+					return false, false, errors.New("invalid node authentication challenge")
+				}
+				challenge = obj.Challenge
+				probeIPs = append(probeIPs, obj.CoordinatorProbeIPs...)
+			}
+			if !strings.HasPrefix(challenge, "FLUXNET_AGENT_AUTH_V1:") ||
+				len(challenge) != len("FLUXNET_AGENT_AUTH_V1:")+64 {
+				return false, false, errors.New("invalid node authentication challenge")
+			}
+			// HD-P0-14: apply CoordinatorProbeIPs (top-level envelope or object payload) immediately BEFORE inbound probe runs.
+			if len(probeIPs) > 0 {
+				c.transport.SetCoordinatorIPs(probeIPs...)
+			}
+			// HD-P0-06: seamlessly verify and apply signed Coordinator dual-key rotation before auth_ack pin check.
+			if env.CoordinatorPub != "" && env.CoordinatorPubPrev != "" && env.CoordKeyRotateSig != "" &&
+				strings.TrimSpace(c.cfg.CoordPubKeyPin) == "" && c.cfg.DataDir != "" {
+				if existingPins, pinErr := identity.LoadPinnedCoordinatorPubKeys(c.cfg.DataDir); pinErr == nil && len(existingPins) > 0 {
+					if rotErr := identity.RotatePinnedCoordinatorPubKey(c.cfg.DataDir, env.CoordinatorPubPrev, env.CoordinatorPub, env.CoordKeyRotateSig); rotErr != nil {
+						log.Printf("[agent %s] SECURITY ALERT: rejected invalid handshake coordinator key rotation: %v", shortID(c.id.NodeID), rotErr)
+					} else {
+						log.Printf("[agent %s] verified and pinned rotated Coordinator public key during handshake", shortID(c.id.NodeID))
+					}
+				}
+			}
+			proof := ed25519.Sign(c.id.PrivateKey, []byte(challenge))
+			msg, _ := protocol.MarshalEnvelope("auth_proof", hex.EncodeToString(proof))
+			select {
+			case sendCh <- msg:
+			case <-sessCtx.Done():
+				return false, false, sessCtx.Err()
+			}
+
+		case "auth_ack":
+			var ack protocol.AuthAckPayload
+			if err := json.Unmarshal(env.Payload, &ack); err == nil {
+				// §4.7.6 Coordinator public key pinning (prevent domain-hijack MITM)
+				if ack.CoordinatorPub != "" {
+					if !c.cfg.DevMode || c.cfg.CoordPubKeyPin != "" {
+						if err := identity.VerifyOrPinCoordinatorPubKey(c.cfg.DataDir, ack.CoordinatorPub, c.cfg.CoordPubKeyPin); err != nil {
+							log.Printf("[agent %s] SECURITY ALERT: %v", c.id.NodeID[:8], err)
+							return true, false, err
+						}
+					}
+					if pub, decErr := hex.DecodeString(ack.CoordinatorPub); decErr == nil {
+						c.transport.SetCoordinatorPubKey(pub)
+						c.stateMu.Lock()
+						c.coordPubHex = ack.CoordinatorPub
+						c.stateMu.Unlock()
+					}
+				}
+				c.quota.ApplyRemote(ack.EffectiveLimits)
+				if len(ack.CoordinatorProbeIPs) > 0 {
+					c.transport.SetCoordinatorIPs(ack.CoordinatorProbeIPs...)
+				}
+				if ack.SecurityPolicy != nil {
+					c.transport.SetSecurityPolicy(*ack.SecurityPolicy)
+					c.stateMu.Lock()
+					c.secPolicy = *ack.SecurityPolicy
+					c.stateMu.Unlock()
+				}
+				// §11 Clock skew check (>30s warning)
+				var skewSec int64
+				if ack.ServerTimeMs > 0 {
+					skewSec = (time.Now().UnixMilli() - ack.ServerTimeMs) / 1000
+					if skewSec > 30 || skewSec < -30 {
+						log.Printf("[agent %s] WARNING: system clock skew is %ds vs Coordinator (>30s); enable NTP/chrony!", c.id.NodeID[:8], skewSec)
+					}
+				}
+				c.stateMu.Lock()
+				c.reachability = ack.Reachability
+				c.lastProbeOK = ack.Reachability == "public"
+				c.probeError = ack.ProbeError
+				c.portError = ack.PortError
+				c.clockSkewSec = skewSec
+				c.stateMu.Unlock()
+				authenticated.Store(true)
+				authedAtNano.Store(time.Now().UnixNano())
+				lastStatusWrite = time.Now()
+				c.writeStatus(true)
+
+				// Confirm any pending self-upgrade once online stably for 30s (HD-P0-16).
+				if c.cfg.DataDir != "" {
+					go func(dataDir string) {
+						t := time.NewTimer(stableSessionResetWindow)
+						defer t.Stop()
+						select {
+						case <-t.C:
+							_ = updater.ConfirmUpgradeHealthy(dataDir)
+						case <-sessCtx.Done():
+						}
+					}(c.cfg.DataDir)
+				}
+
+				if ack.PortError != "" {
+					log.Printf("[agent %s] WARNING: port rejected by platform policy (%s); running in NAT mode", c.id.NodeID[:8], ack.PortError)
+				}
+				log.Printf("[agent %s] online as %s (%s, reach=%s, stack=%s, mode=%s)",
+					shortID(ack.NodeID), ack.AccountAlias, ack.GeoLabel, ack.Reachability, c.cfg.IPStack, c.cfg.InstallMode)
+				go c.flushPendingReceipts(sessCtx, sendCh)
+			}
+
+		case "coord_key_rotate":
+			var rot protocol.CoordKeyRotatePayload
+			if err := json.Unmarshal(env.Payload, &rot); err == nil {
+				c.stateMu.RLock()
+				oldHex := c.coordPubHex
+				c.stateMu.RUnlock()
+				if err := identity.RotatePinnedCoordinatorPubKey(c.cfg.DataDir, oldHex, rot.NewPubKeyHex, rot.OldKeySigHex); err != nil {
+					log.Printf("[agent %s] SECURITY ALERT: rejected invalid coordinator key rotation: %v", c.id.NodeID[:8], err)
+				} else if newPub, decErr := hex.DecodeString(rot.NewPubKeyHex); decErr == nil {
+					c.transport.SetCoordinatorPubKey(newPub)
+					c.stateMu.Lock()
+					c.coordPubHex = rot.NewPubKeyHex
+					c.stateMu.Unlock()
+					log.Printf("[agent %s] verified and pinned rotated Coordinator public key", c.id.NodeID[:8])
+				}
+			}
+
+		case "config_push":
+			var cfgPush protocol.ConfigPushPayload
+			if err := json.Unmarshal(env.Payload, &cfgPush); err == nil {
+				c.quota.ApplyRemote(cfgPush.EffectiveLimits)
+				if cfgPush.SecurityPolicy != nil {
+					c.transport.SetSecurityPolicy(*cfgPush.SecurityPolicy)
+					c.stateMu.Lock()
+					c.secPolicy = *cfgPush.SecurityPolicy
+					c.stateMu.Unlock()
+				}
+				if cfgPush.ListenPort != nil {
+					go c.handleHotPortSwitch(sessCtx, sendCh, *cfgPush.ListenPort, cfgPush.AdvertisePort)
+				}
+				if cfgPush.Action == "rotate_secret" {
+					go c.performSecretRotation(sessCtx, sendCh)
+				}
+				log.Printf("[agent %s] applied remote config_push (perTask=%dMB, interval=%ds)",
+					c.id.NodeID[:8], cfgPush.EffectiveLimits.LimitPerTaskBytes/(1024*1024), cfgPush.EffectiveLimits.MinTaskIntervalSec)
+			}
+
+		case "secret_rotate_ack":
+			var ack protocol.SecretRotateAckPayload
+			if err := json.Unmarshal(env.Payload, &ack); err == nil {
+				if ack.Reachability != "" {
+					c.stateMu.Lock()
+					c.reachability = ack.Reachability
+					c.lastProbeOK = ack.Reachability == "public"
+					c.probeError = ack.ProbeError
+					c.stateMu.Unlock()
+					c.writeStatus(true)
+				}
+				log.Printf("[agent %s] endpoint secret rotation ack v%d (ok=%v, reach=%s)", c.id.NodeID[:8], ack.SecretVersion, ack.OK, ack.Reachability)
+			}
+
+		case "upgrade_push":
+			var upReq protocol.UpgradePushPayload
+			if err := json.Unmarshal(env.Payload, &upReq); err == nil {
+				go c.handleRemoteUpgrade(sessCtx, sendCh, upReq)
+			}
+
+		case "kick_blocked":
+			var kick protocol.KickBlockedPayload
+			_ = json.Unmarshal(env.Payload, &kick)
+			if kick.Code == "REGION_BLOCKED" || kick.Code == "403_REGION_BLOCKED" {
+				log.Printf("[agent %s] REGION_BLOCKED: 当前网络所在地区暂不支持接入（%s） / Current network region is not supported (%s) — stopping auto-reconnect",
+					c.id.NodeID[:8], kick.Reason, kick.Code)
+			} else {
+				log.Printf("[agent %s] KICKED (%s): %s — stopping auto-reconnect", c.id.NodeID[:8], kick.Code, kick.Reason)
+			}
+			return true, false, errors.New(kick.Code + ": " + kick.Reason)
+
+		case "error":
+			var rejected struct {
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			}
+			if json.Unmarshal(env.Payload, &rejected) == nil && strings.HasPrefix(rejected.Code, "401_") {
+				log.Printf("[agent %s] authentication rejected (%s): %s — stopping auto-reconnect",
+					shortID(c.id.NodeID), rejected.Code, rejected.Message)
+				return true, false, errors.New(rejected.Code + ": " + rejected.Message)
+			}
+			log.Printf("[agent %s] server error: %s", shortID(c.id.NodeID), string(env.Payload))
+
+		case "receipt_ack":
+			var ack struct {
+				TaskID         string `json:"task_id"`
+				OK             bool   `json:"ok"`
+				SenderReward   string `json:"sender_reward"`
+				ReceiverReward string `json:"receiver_reward"`
+				Error          string `json:"error"`
+			}
+			if err := json.Unmarshal(env.Payload, &ack); err == nil {
+				if ack.TaskID != "" {
+					c.ackPendingReceipt(ack.TaskID)
+				}
+				if ack.OK {
+					log.Printf("[agent %s] receipt verified task=%s… rewards=(A:%s, B:%s uFlux)", c.id.NodeID[:8], shortID(ack.TaskID), ack.SenderReward, ack.ReceiverReward)
+				} else {
+					log.Printf("[agent %s] receipt rejected task=%s… err=%s", c.id.NodeID[:8], shortID(ack.TaskID), ack.Error)
+				}
+			}
+
+		case "task_assign":
+			var assign protocol.TaskAssignPayload
+			if err := json.Unmarshal(env.Payload, &assign); err != nil {
+				continue
+			}
+			var slot *atomic.Bool
+			if assign.Role == "sender" {
+				slot = &c.sendBusy
+			} else {
+				slot = &c.recvBusy
+			}
+			if !slot.CompareAndSwap(false, true) {
+				failMsg, _ := protocol.MarshalEnvelope("task_failed", protocol.TaskDiagnosticPayload{
+					TaskID: assign.Token.TaskID,
+					Stage:  "busy",
+				})
+				select {
+				case sendCh <- failMsg:
+				default:
+				}
+				continue
+			}
+			go c.handleTask(sessCtx, assign, slot, sendCh)
+		}
+	}
+}
+
+func (c *Client) maintenanceLoop(ctx context.Context, sendCh chan<- []byte) {
+	certTicker := time.NewTicker(1 * time.Hour)
+	defer certTicker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-certTicker.C:
+			c.stateMu.RLock()
+			rotHours := c.secPolicy.SecretRotateHours
+			c.stateMu.RUnlock()
+			if rotHours <= 0 {
+				rotHours = 24
+			}
+			// §4.2 Auto-rotate endpoint_secret based on persisted rotated_at (survives WS reconnects)
+			if time.Since(c.id.SecretRotatedAt()) >= time.Duration(rotHours)*time.Hour {
+				c.performSecretRotation(ctx, sendCh)
+			}
+			// §4.7.5 Check custom cert reload every hour; §4.7.4 rotate 90d self-signed cert every 30 days (<=60d left)
+			_, _, notAfterUnix, mode := c.id.TLSMeta()
+			var changed bool
+			var err error
+			if mode == "custom" {
+				changed, err = c.id.ReloadCustomCertIfChanged()
+			} else if time.Until(time.Unix(notAfterUnix, 0)) <= 60*24*time.Hour {
+				changed, err = c.id.RotateTransportCert()
+			}
+			if err != nil {
+				log.Printf("[agent %s] TLS cert check/rotate warning: %v", c.id.NodeID[:8], err)
+			} else if changed {
+				spkiHex, sigHex, nextExp, nextMode := c.id.TLSMeta()
+				msg, _ := protocol.MarshalEnvelope("tls_cert_update", protocol.TLSCertUpdatePayload{
+					TLSSPKISHA256: spkiHex,
+					TLSBindingSig: sigHex,
+					TLSNotAfter:   nextExp,
+					TLSCertMode:   nextMode,
+				})
+				select {
+				case sendCh <- msg:
+					log.Printf("[agent %s] reported rotated/reloaded TLS cert SPKI=%s…", c.id.NodeID[:8], spkiHex[:12])
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
+	}
+}
+
+func (c *Client) performSecretRotation(ctx context.Context, sendCh chan<- []byte) {
+	c.stateMu.RLock()
+	graceMin := c.secPolicy.SecretGraceMinutes
+	c.stateMu.RUnlock()
+	if graceMin <= 0 {
+		graceMin = 10
+	}
+	nextSec, nextVer, err := c.id.RotateEndpointSecret(time.Duration(graceMin) * time.Minute)
+	if err != nil {
+		log.Printf("[agent %s] endpoint secret rotation failed: %v", c.id.NodeID[:8], err)
+		return
+	}
+	msg, _ := protocol.MarshalEnvelope("secret_rotate", protocol.SecretRotatePayload{
+		EndpointSecret: hex.EncodeToString(nextSec),
+		SecretVersion:  nextVer,
+	})
+	select {
+	case sendCh <- msg:
+		log.Printf("[agent %s] rotated endpoint secret -> v%d (grace=%dm)", c.id.NodeID[:8], nextVer, graceMin)
+	case <-ctx.Done():
+	}
+}
+
+func (c *Client) handleHotPortSwitch(ctx context.Context, sendCh chan<- []byte, targetPort int, targetAdvPort *int) {
+	c.stateMu.RLock()
+	curListen := c.listenPort
+	curAdv := c.advertisePort
+	c.stateMu.RUnlock()
+
+	desiredAdv := targetPort
+	if targetAdvPort != nil && *targetAdvPort >= 0 {
+		desiredAdv = *targetAdvPort
+	}
+	if targetPort == curListen && desiredAdv == curAdv {
+		return
+	}
+
+	actualPort := curListen
+	var bindErrStr string
+	if targetPort != curListen {
+		p, err := c.transport.RebindListener(targetPort)
+		if err != nil {
+			bindErrStr = err.Error()
+			log.Printf("[agent %s] hot port switch to :%d failed (keeping :%d): %v", c.id.NodeID[:8], targetPort, curListen, err)
+		} else {
+			actualPort = p
+			if targetAdvPort == nil {
+				desiredAdv = actualPort
+			}
+			log.Printf("[agent %s] hot-switched TLS data-plane port :%d -> :%d (advertise=%d)", c.id.NodeID[:8], curListen, actualPort, desiredAdv)
+		}
+	}
+
+	if bindErrStr == "" {
+		c.stateMu.Lock()
+		c.listenPort = actualPort
+		c.advertisePort = desiredAdv
+		c.stateMu.Unlock()
+		c.writeStatus(true)
+	}
+	msg, _ := protocol.MarshalEnvelope("port_changed", protocol.PortChangedPayload{
+		ListenPort:    actualPort,
+		AdvertisePort: desiredAdv,
+		Error:         bindErrStr,
+	})
+	select {
+	case sendCh <- msg:
+	case <-ctx.Done():
+	}
+}
+
+func (c *Client) handleTask(ctx context.Context, assign protocol.TaskAssignPayload, slot *atomic.Bool, sendCh chan<- []byte) {
+	defer slot.Store(false)
+
+	res := c.transport.ExecuteTask(ctx, assign)
+	if res.Err != nil {
+		log.Printf("[agent %s] task %s (%s) failed: %v", c.id.NodeID[:8], shortID(assign.Token.TaskID), assign.Role, res.Err)
+		failMsg, _ := protocol.MarshalEnvelope("task_failed", protocol.TaskDiagnosticPayload{
+			TaskID: res.TaskID, Stage: res.Stage, Telemetry: res.Telemetry,
+		})
+		select {
+		case sendCh <- failMsg:
+		case <-ctx.Done():
+		}
+		return
+	}
+
+	if assign.Role == "sender" {
+		sentMsg, _ := protocol.MarshalEnvelope("task_sent", protocol.TaskDiagnosticPayload{
+			TaskID: res.TaskID, DurationMs: res.DurationMs, Telemetry: res.Telemetry,
+		})
+		select {
+		case sendCh <- sentMsg:
+		case <-ctx.Done():
+		}
+		return
+	}
+
+	payload := protocol.ReceiptSubmitPayload{
+		TaskID:     res.TaskID,
+		SampleHash: res.SampleHash,
+		FullHash:   res.FullHash,
+		DurationMs: res.DurationMs,
+		Telemetry:  res.Telemetry,
+		SigA:       res.SigA,
+		SigB:       res.SigB,
+	}
+	c.enqueuePendingReceipt(payload)
+	rcptMsg, _ := protocol.MarshalEnvelope("receipt_submit", payload)
+	select {
+	case sendCh <- rcptMsg:
+	case <-ctx.Done():
+	}
+}
+
+func (c *Client) handleRemoteUpgrade(ctx context.Context, sendCh chan<- []byte, req protocol.UpgradePushPayload) {
+	report := func(stage, msg string) {
+		raw, err := protocol.MarshalEnvelope("upgrade_status", protocol.UpgradeStatusPayload{
+			TargetVersion:  req.TargetVersion,
+			CurrentVersion: c.cfg.Version,
+			Stage:          stage,
+			Message:        msg,
+		})
+		if err != nil {
+			return
+		}
+		select {
+		case sendCh <- raw:
+		case <-ctx.Done():
+		default:
+		}
+	}
+
+	if !c.cfg.AllowRemoteUpgrade {
+		log.Printf("[agent %s] ignoring remote upgrade_push (disabled by local configuration)", shortID(c.id.NodeID))
+		report("skipped", "remote upgrade disabled by local node configuration")
+		return
+	}
+	if !c.upgrading.CompareAndSwap(false, true) {
+		report("skipped", "upgrade already in progress")
+		return
+	}
+	defer c.upgrading.Store(false)
+
+	deadline := time.Now().Add(30 * time.Second)
+	for (c.sendBusy.Load() || c.recvBusy.Load()) && time.Now().Before(deadline) {
+		select {
+		case <-time.After(250 * time.Millisecond):
+		case <-ctx.Done():
+			return
+		}
+	}
+
+	upCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	// Remote upgrade_push NEVER permits downgrade even if Force=true (§7)
+	res, err := updater.Perform(upCtx, updater.Config{
+		CurrentVersion:        c.cfg.Version,
+		GitHubRepo:            c.cfg.GitHubRepo,
+		DataDir:               c.cfg.DataDir,
+		AllowDowngradeOnForce: false,
+	}, req, func(stage, msg string) {
+		log.Printf("[agent %s] [upgrade:%s] %s", shortID(c.id.NodeID), stage, msg)
+		report(stage, msg)
+	})
+	if err != nil {
+		log.Printf("[agent %s] remote upgrade failed: %v", shortID(c.id.NodeID), err)
+		report("failed", err.Error())
+		return
+	}
+	if !res.Upgraded {
+		return
+	}
+
+	time.Sleep(350 * time.Millisecond)
+	c.transport.Close()
+	if err := updater.RestartProcess(res.ExePath); err != nil {
+		log.Printf("[agent %s] restart after upgrade failed (%v); rolling back .bak", shortID(c.id.NodeID), err)
+		if rbErr := updater.RollbackBinary(res.ExePath); rbErr != nil {
+			log.Printf("[agent %s] rollback failed: %v", shortID(c.id.NodeID), rbErr)
+		} else {
+			_ = updater.ConfirmUpgradeHealthy(c.cfg.DataDir)
+		}
+		report("failed", "installed but restart failed (rolled back): "+err.Error())
+	}
+}
+
+func shortID(s string) string {
+	if len(s) > 8 {
+		return s[:8]
+	}
+	return s
+}

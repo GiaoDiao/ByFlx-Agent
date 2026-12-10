@@ -1,0 +1,29 @@
+# Build & release artifacts
+dist/
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.txt
+
+# Secrets, private keys & local runtime data (NEVER commit to public Agent repo)
+*.key
+*.pem
+*.crt
+*.p12
+*.pfx
+*.bfxenc
+*.log
+.env
+.env.*
+data/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo

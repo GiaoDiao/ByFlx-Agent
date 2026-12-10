@@ -1,0 +1,220 @@
+package protocol
+
+import "encoding/json"
+
+// Envelope wraps all Agent <-> Server control-plane WebSocket messages.
+type Envelope struct {
+	Type    string          `json:"type"`
+	Payload json.RawMessage `json:"payload"`
+}
+
+// LocalLimits reports the Agent's local hard protection limits.
+type LocalLimits struct {
+	QuotaTimezone          string `json:"quota_timezone,omitempty"`
+	MinTaskIntervalSec     int    `json:"min_task_interval_sec"`
+	LimitPerTaskBytes      uint64 `json:"limit_per_task_bytes"`
+	LimitDailyBytes        uint64 `json:"limit_daily_bytes"`
+	LimitMonthlyBytes      uint64 `json:"limit_monthly_bytes"`
+	MonthlyResetDay        int    `json:"monthly_reset_day"`
+	BandwidthThresholdMbps int    `json:"bandwidth_threshold_mbps"`
+}
+
+const (
+	CapDuplex          = "duplex"
+	CapHashPathV1      = "hash_path_v1"
+	CapSignedUpgradeV1 = "signed_upgrade_v1"
+)
+
+// HasCapability reports whether caps contains target.
+func HasCapability(caps []string, target string) bool {
+	for _, c := range caps {
+		if c == target {
+			return true
+		}
+	}
+	return false
+}
+
+// AgentRuntimeSecurity carries platform-managed inbound hardening limits pushed to Agents (§4.6, §10.2).
+type AgentRuntimeSecurity struct {
+	StrictPeerIP         bool `json:"strict_peer_ip"`
+	MaxInboundHandshakes int  `json:"max_inbound_handshakes"`
+	PerIPConnPerMin      int  `json:"per_ip_conn_per_min"`
+	HandshakeTimeoutSec  int  `json:"handshake_timeout_sec"`
+	SecretRotateHours    int  `json:"secret_rotate_hours"`
+	SecretGraceMinutes   int  `json:"secret_grace_minutes"`
+}
+
+type AuthPayload struct {
+	KeyChallenge       bool        `json:"key_challenge,omitempty"`
+	FluxToken          string      `json:"flux_token"` // required registered 32-char Access Key for new or detached nodes (empty/unknown keys are rejected)
+	PublicKey          string      `json:"public_key"` // hex 32B Ed25519 pubkey
+	ListenPort         int         `json:"listen_port"`
+	AdvertisePort      int         `json:"advertise_port,omitempty"` // public port if different from listen_port (Docker/NAT forward)
+	ListenHost         string      `json:"listen_host,omitempty"`    // optional local override for dev testing
+	AdvertiseHost      string      `json:"advertise_host,omitempty"` // optional public host override
+	IPStack            string      `json:"ip_stack"`                 // "v4" | "v6" | "dual"
+	Version            string      `json:"version"`
+	OS                 string      `json:"os,omitempty"`
+	Arch               string      `json:"arch,omitempty"`
+	InstallMode        string      `json:"install_mode,omitempty"` // "script" | "docker" | "manual"
+	RunAsRoot          bool        `json:"run_as_root,omitempty"`
+	Capabilities       []string    `json:"capabilities,omitempty"` // ["duplex", "hash_path_v1", "signed_upgrade_v1"]
+	EndpointSecret     string      `json:"endpoint_secret,omitempty"` // hex 32B secret (only on first connect / rotation; NEVER logged or returned)
+	SecretVersion      int         `json:"secret_version,omitempty"`
+	TLSSPKISHA256      string      `json:"tls_spki_sha256,omitempty"` // hex 32B SPKI SHA-256 of transport TLS cert
+	TLSBindingSig      string      `json:"tls_binding_sig,omitempty"` // hex 64B Ed25519 sig binding SPKI+NotAfter
+	TLSNotAfter        int64       `json:"tls_not_after,omitempty"`   // Unix seconds
+	TLSCertMode        string      `json:"tls_cert_mode,omitempty"`   // "self_signed" | "custom"
+	PaceMode           string      `json:"pace_mode,omitempty"`       // "even" | "burst"
+	AllowRemoteUpgrade *bool       `json:"allow_remote_upgrade,omitempty"`
+	ClientTimeMs       int64       `json:"client_time_ms,omitempty"`
+	Timezone           string      `json:"timezone,omitempty"`
+	LocalLimits        LocalLimits `json:"local_limits"`
+	GeoHint            string      `json:"geo_hint,omitempty"` // dev-only hint when GeoLite2 mmdb is absent
+}
+
+// AuthChallengePayload is sent by Coordinator -> Agent during WS authentication.
+// Agents also remain backward-compatible with legacy plain-string auth_challenge payloads.
+type AuthChallengePayload struct {
+	Challenge           string   `json:"challenge"`
+	CoordinatorProbeIPs []string `json:"coordinator_probe_ips,omitempty"`
+}
+
+type AuthAckPayload struct {
+	NodeID                 string                `json:"node_id"`
+	AccountAlias           string                `json:"account_alias"`
+	CoordinatorPub         string                `json:"coordinator_pub"` // hex Ed25519 pubkey to verify TaskTokens
+	Reachability           string                `json:"reachability"`    // "public" | "nat"
+	EffectiveLimits        LocalLimits           `json:"effective_limits"`
+	GeoLabel               string                `json:"geo_label"`
+	ServerTimeMs           int64                 `json:"server_time_ms,omitempty"`
+	EffectiveListenPort    int                   `json:"effective_listen_port,omitempty"`
+	EffectiveAdvertisePort int                   `json:"effective_advertise_port,omitempty"`
+	PortError              string                `json:"port_error,omitempty"`  // e.g. "PORT_NOT_ALLOWED"
+	ProbeError             string                `json:"probe_error,omitempty"` // human-readable probe diagnostic
+	CoordinatorProbeIPs    []string              `json:"coordinator_probe_ips,omitempty"`
+	SecurityPolicy         *AgentRuntimeSecurity `json:"security_policy,omitempty"`
+}
+
+type HeartbeatPayload struct {
+	Status           string `json:"status"` // "idle" | "busy" | "quota_sleep"
+	RemDailyBytes    uint64 `json:"rem_daily_bytes"`
+	RemMonthlyBytes  uint64 `json:"rem_monthly_bytes"`
+	UsedDailyBytes   uint64 `json:"used_daily_bytes"`
+	UsedMonthlyBytes uint64 `json:"used_monthly_bytes"`
+	HostBusy         bool   `json:"host_busy"`
+}
+
+type TaskAssignPayload struct {
+	Role           string    `json:"role"`      // "sender" | "receiver"
+	DialMode       string    `json:"dial_mode"` // "A_DIALS_B" | "B_DIALS_A"
+	PeerAddr       string    `json:"peer_addr"` // only set for the dialing party!
+	PeerPubKey     string    `json:"peer_pub_key"`
+	PeerSPKISHA256 string    `json:"peer_spki_sha256,omitempty"` // SPKI SHA-256 pin of peer's transport cert
+	HashPath       string    `json:"hash_path,omitempty"`        // ONLY sent to dialer! One-time HMAC path
+	ExpectedPeerIP string    `json:"expected_peer_ip,omitempty"` // ONLY sent to listener for pre-TLS IP filter
+	SecretVersion  int       `json:"secret_version,omitempty"`
+	UseHashPath    bool      `json:"use_hash_path,omitempty"` // true when listener supports hash_path_v1
+	Token          TaskToken `json:"token"`
+	SeedHex        string    `json:"seed_hex,omitempty"` // ONLY populated for Sender A! Never sent to B!
+}
+
+// TransferTelemetry contains measurements made by the reporting Agent.
+type TransferTelemetry struct {
+	BytesObserved uint64 `json:"bytes_observed"`
+	DialMs        *int   `json:"dial_ms,omitempty"`
+	TTFBMs        *int   `json:"ttfb_ms,omitempty"`
+	TransferMs    *int   `json:"transfer_ms,omitempty"`
+}
+
+type TaskDiagnosticPayload struct {
+	TaskID     string             `json:"task_id"`
+	Stage      string             `json:"stage,omitempty"`
+	Reason     string             `json:"reason,omitempty"`
+	DurationMs int                `json:"duration_ms,omitempty"`
+	Telemetry  *TransferTelemetry `json:"telemetry,omitempty"`
+}
+
+type ReceiptSubmitPayload struct {
+	TaskID     string             `json:"task_id"`
+	SampleHash string             `json:"sample_hash"` // hex 32B
+	FullHash   string             `json:"full_hash"`   // hex 32B
+	DurationMs int                `json:"duration_ms"`
+	Telemetry  *TransferTelemetry `json:"telemetry,omitempty"`
+	SigA       string             `json:"sig_a"` // hex 64B
+	SigB       string             `json:"sig_b"` // hex 64B
+}
+
+type ConfigPushPayload struct {
+	EffectiveLimits LocalLimits           `json:"effective_limits"`
+	ListenPort      *int                  `json:"listen_port,omitempty"`
+	AdvertisePort   *int                  `json:"advertise_port,omitempty"`
+	SecurityPolicy  *AgentRuntimeSecurity `json:"security_policy,omitempty"`
+	Action          string                `json:"action,omitempty"` // "" | "rotate_secret" | "reprobe"
+}
+
+// SecretRotatePayload is sent by Agent -> Coordinator when rotating endpoint_secret (§4.2).
+type SecretRotatePayload struct {
+	EndpointSecret string `json:"endpoint_secret"` // hex 32B new secret
+	SecretVersion  int    `json:"secret_version"`
+}
+
+type SecretRotateAckPayload struct {
+	OK            bool   `json:"ok"`
+	SecretVersion int    `json:"secret_version"`
+	Reachability  string `json:"reachability,omitempty"`
+	ProbeError    string `json:"probe_error,omitempty"`
+	Error         string `json:"error,omitempty"`
+}
+
+// TLSCertUpdatePayload is sent by Agent -> Coordinator when rotating or reloading its TLS cert (§4.7.4/4.7.5).
+type TLSCertUpdatePayload struct {
+	TLSSPKISHA256 string `json:"tls_spki_sha256"`
+	TLSBindingSig string `json:"tls_binding_sig"`
+	TLSNotAfter   int64  `json:"tls_not_after"`
+	TLSCertMode   string `json:"tls_cert_mode"`
+}
+
+// PortChangedPayload is sent by Agent -> Coordinator after hot-switching its listening port (§3.2).
+type PortChangedPayload struct {
+	ListenPort    int    `json:"listen_port"`
+	AdvertisePort int    `json:"advertise_port"`
+	Error         string `json:"error,omitempty"`
+}
+
+// CoordKeyRotatePayload is pushed by Coordinator -> Agent when rotating its signing key (§4.7.6).
+type CoordKeyRotatePayload struct {
+	NewPubKeyHex string `json:"new_pub_key_hex"`
+	OldKeySigHex string `json:"old_key_sig_hex"`
+}
+
+type KickBlockedPayload struct {
+	Code   string `json:"code"` // "403_REGION_BLOCKED" | "403_BANNED"
+	Reason string `json:"reason"`
+}
+
+// UpgradePushPayload is pushed by Coordinator to instruct an online Agent to self-upgrade from GitHub Releases.
+type UpgradePushPayload struct {
+	TargetVersion string `json:"target_version,omitempty"` // e.g. "v1.8.0" or "latest"
+	ManifestURL   string `json:"manifest_url,omitempty"`   // GitHub Releases manifest.json URL
+	DownloadURL   string `json:"download_url,omitempty"`   // deprecated direct URL (rejected unless test mode)
+	SHA256        string `json:"sha256,omitempty"`
+	Force         bool   `json:"force,omitempty"` // re-install even if TargetVersion == current
+}
+
+// UpgradeStatusPayload is sent by Agent to Coordinator reporting remote self-upgrade progress.
+type UpgradeStatusPayload struct {
+	TargetVersion  string `json:"target_version"`
+	CurrentVersion string `json:"current_version"`
+	Stage          string `json:"stage"` // "downloading" | "verifying" | "installing" | "restarting" | "skipped" | "failed"
+	Message        string `json:"message,omitempty"`
+}
+
+func MarshalEnvelope(msgType string, payload any) ([]byte, error) {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(Envelope{Type: msgType, Payload: raw})
+}

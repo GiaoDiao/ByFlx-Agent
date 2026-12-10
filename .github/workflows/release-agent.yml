@@ -1,0 +1,426 @@
+name: Release ByFlx Agent
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag (e.g. v1.8.0 or v1.8.0-rc.1)"
+        required: true
+        type: string
+      prerelease:
+        description: "Mark as GitHub pre-release"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-agent-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test-agent:
+    name: Verify Protocol, Agent & Installers
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+          cache: true
+          cache-dependency-path: |
+            pkg/protocol/go.sum
+            agent/go.sum
+
+      - name: Test pkg/protocol
+        working-directory: pkg/protocol
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+
+      - name: Test agent
+        working-directory: agent
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+
+      - name: Check installer scripts syntax
+        run: |
+          set -euo pipefail
+          bash -n scripts/install-agent.sh
+          pwsh -NoProfile -Command '
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile(
+              (Resolve-Path "scripts/install-agent.ps1").Path,
+              [ref]$tokens,
+              [ref]$errors
+            )
+            if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error $_.ToString() }
+              exit 1
+            }
+            Write-Host "PowerShell AST syntax OK: scripts/install-agent.ps1"
+          '
+
+  build-release:
+    name: Build, Sign & Publish 6-Platform Release
+    needs: test-agent
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+          cache: true
+          cache-dependency-path: |
+            pkg/protocol/go.sum
+            agent/go.sum
+
+      - name: Resolve & validate SemVer release version
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          GITHUB_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${GITHUB_REPO}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Invalid github.repository format: ${GITHUB_REPO}"
+            exit 1
+          fi
+
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            VERSION="${INPUT_VERSION}"
+          else
+            VERSION="${GITHUB_REF_NAME}"
+          fi
+
+          if [[ ! "${VERSION}" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9]+(\.[A-Za-z0-9]+)*)?$ ]]; then
+            echo "::error::Invalid SemVer release version: ${VERSION} (expected vX.Y.Z or vX.Y.Z-rc.1)"
+            exit 1
+          fi
+          case "${VERSION}" in
+            v*) ;;
+            *) VERSION="v${VERSION}" ;;
+          esac
+
+          IS_PRERELEASE="false"
+          if [[ "${INPUT_PRERELEASE:-false}" == "true" ]] || [[ "${VERSION}" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
+
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "commit=${GITHUB_SHA:0:8}" >> "$GITHUB_OUTPUT"
+          echo "build_time=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+      - name: Build pure-Go sign-release & enforce signing key gate (OPS-07 / HD-P0-16)
+        id: signgate
+        env:
+          IS_PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+          SIGNING_KEY: ${{ secrets.AGENT_RELEASE_SIGNING_KEY }}
+          PUBKEY_1: ${{ vars.AGENT_RELEASE_PUBKEY_1 }}
+          PUBKEY_2: ${{ vars.AGENT_RELEASE_PUBKEY_2 }}
+        run: |
+          set -euo pipefail
+          (
+            cd agent
+            go build -trimpath -o /tmp/sign-release ./cmd/sign-release
+          )
+
+          PUB1="$(printf '%s' "${PUBKEY_1:-}" | tr -d '[:space:]')"
+          PUB2="$(printf '%s' "${PUBKEY_2:-}" | tr -d '[:space:]')"
+
+          if [[ -n "${PUB1}" && ! "${PUB1}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "::error::vars.AGENT_RELEASE_PUBKEY_1 must be a 64-character hex Ed25519 public key."
+            exit 1
+          fi
+          if [[ -n "${PUB2}" && ! "${PUB2}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "::error::vars.AGENT_RELEASE_PUBKEY_2 must be a 64-character hex Ed25519 public key."
+            exit 1
+          fi
+
+          EXPECTED_PUBS="${PUB1}"
+          if [[ -n "${PUB2}" ]]; then
+            if [[ -n "${EXPECTED_PUBS}" ]]; then
+              EXPECTED_PUBS="${EXPECTED_PUBS},${PUB2}"
+            else
+              EXPECTED_PUBS="${PUB2}"
+            fi
+          fi
+
+          if [[ "${IS_PRERELEASE}" != "true" ]]; then
+            if [[ -z "${SIGNING_KEY:-}" ]]; then
+              echo "::error::Fail-Closed: secrets.AGENT_RELEASE_SIGNING_KEY is required for stable releases."
+              exit 1
+            fi
+            if [[ -z "${PUB1}" ]]; then
+              echo "::error::Fail-Closed: vars.AGENT_RELEASE_PUBKEY_1 is required for stable releases."
+              exit 1
+            fi
+            AGENT_RELEASE_SIGNING_KEY="${SIGNING_KEY}" /tmp/sign-release -check-key -expect-pub "${EXPECTED_PUBS}"
+            echo "should_sign=true" >> "$GITHUB_OUTPUT"
+            echo "expected_pubs=${EXPECTED_PUBS}" >> "$GITHUB_OUTPUT"
+          else
+            if [[ -z "${SIGNING_KEY:-}" ]]; then
+              echo "::warning::Prerelease build without secrets.AGENT_RELEASE_SIGNING_KEY — skipping offline Ed25519 manifest signature."
+              echo "should_sign=false" >> "$GITHUB_OUTPUT"
+              echo "expected_pubs=" >> "$GITHUB_OUTPUT"
+            else
+              if [[ -z "${EXPECTED_PUBS}" ]]; then
+                echo "::error::Fail-Closed: secrets.AGENT_RELEASE_SIGNING_KEY is configured, so vars.AGENT_RELEASE_PUBKEY_1 must also be configured to enforce mathematical consistency."
+                exit 1
+              fi
+              AGENT_RELEASE_SIGNING_KEY="${SIGNING_KEY}" /tmp/sign-release -check-key -expect-pub "${EXPECTED_PUBS}"
+              echo "should_sign=true" >> "$GITHUB_OUTPUT"
+              echo "expected_pubs=${EXPECTED_PUBS}" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+      - name: Cross-compile static Agent binaries (6 platforms)
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          GIT_COMMIT: ${{ steps.meta.outputs.commit }}
+          BUILD_TIME: ${{ steps.meta.outputs.build_time }}
+          GITHUB_REPO: ${{ github.repository }}
+          RELEASE_PUBKEY_1: ${{ vars.AGENT_RELEASE_PUBKEY_1 }}
+          RELEASE_PUBKEY_2: ${{ vars.AGENT_RELEASE_PUBKEY_2 }}
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist
+
+          PUB1="$(printf '%s' "${RELEASE_PUBKEY_1:-}" | tr -d '[:space:]')"
+          PUB2="$(printf '%s' "${RELEASE_PUBKEY_2:-}" | tr -d '[:space:]')"
+
+          LDFLAGS="-s -w -X main.Version=${VERSION} -X main.GitCommit=${GIT_COMMIT} -X main.BuildTime=${BUILD_TIME} -X main.DefaultGitHubRepo=${GITHUB_REPO}"
+          if [[ -n "${PUB1}" ]]; then
+            LDFLAGS="${LDFLAGS} -X fluxnet/agent/internal/updater.ReleasePubKey1Hex=${PUB1}"
+          fi
+          if [[ -n "${PUB2}" ]]; then
+            LDFLAGS="${LDFLAGS} -X fluxnet/agent/internal/updater.ReleasePubKey2Hex=${PUB2}"
+          fi
+
+          build_tar() {
+            local goos="$1" goarch="$2" goarm="${3:-}" label="$4"
+            local stage="dist/stage-${label}"
+            mkdir -p "${stage}"
+            echo "Building byflx-agent (${label})..."
+            (
+              cd agent
+              CGO_ENABLED=0 GOOS="${goos}" GOARCH="${goarch}" GOARM="${goarm}" \
+                go build -trimpath -ldflags "${LDFLAGS}" -o "../${stage}/byflx-agent" ./cmd/agent
+            )
+            chmod 0755 "${stage}/byflx-agent"
+            if [[ "${label}" == "linux-amd64" ]]; then
+              "${stage}/byflx-agent" -version
+            fi
+            tar -czf "dist/byflx-agent-${label}.tar.gz" -C "${stage}" byflx-agent
+            rm -rf "${stage}"
+          }
+
+          build_tar linux amd64 "" linux-amd64
+          build_tar linux arm64 "" linux-arm64
+          build_tar linux arm "7" linux-armv7
+          build_tar darwin amd64 "" darwin-amd64
+          build_tar darwin arm64 "" darwin-arm64
+
+          mkdir -p dist/stage-windows-amd64
+          echo "Building byflx-agent (windows-amd64)..."
+          (
+            cd agent
+            CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
+              go build -trimpath -ldflags "${LDFLAGS}" -o "../dist/stage-windows-amd64/byflx-agent.exe" ./cmd/agent
+          )
+          (
+            cd dist/stage-windows-amd64
+            zip -q "../byflx-agent-windows-amd64.zip" byflx-agent.exe
+          )
+          rm -rf dist/stage-windows-amd64
+
+      - name: Stamp installer scripts (repo & release pubkeys)
+        env:
+          GITHUB_REPO: ${{ github.repository }}
+          SHOULD_SIGN: ${{ steps.signgate.outputs.should_sign }}
+          RELEASE_PUBKEY_1: ${{ vars.AGENT_RELEASE_PUBKEY_1 }}
+          RELEASE_PUBKEY_2: ${{ vars.AGENT_RELEASE_PUBKEY_2 }}
+        run: |
+          set -euo pipefail
+          if [[ "${SHOULD_SIGN}" == "true" ]]; then
+            PUB1="$(printf '%s' "${RELEASE_PUBKEY_1:-}" | tr -d '[:space:]')"
+            PUB2="$(printf '%s' "${RELEASE_PUBKEY_2:-}" | tr -d '[:space:]')"
+          else
+            PUB1=""
+            PUB2=""
+          fi
+
+          sed \
+            -e "s|__BYFLX_GITHUB_REPO__|${GITHUB_REPO}|g" \
+            -e "s|__BYFLX_RELEASE_PUBKEY_HEX__|${PUB1}|g" \
+            -e "s|__BYFLX_RELEASE_PUBKEY_2_HEX__|${PUB2}|g" \
+            scripts/install-agent.sh > dist/install-agent.sh
+          chmod 0755 dist/install-agent.sh
+
+          sed \
+            -e "s|__BYFLX_GITHUB_REPO__|${GITHUB_REPO}|g" \
+            -e "s|__BYFLX_RELEASE_PUBKEY_HEX__|${PUB1}|g" \
+            -e "s|__BYFLX_RELEASE_PUBKEY_2_HEX__|${PUB2}|g" \
+            scripts/install-agent.ps1 > dist/install-agent.ps1
+
+          for placeholder in "__BYFLX_GITHUB_REPO__" "__BYFLX_RELEASE_PUBKEY_HEX__" "__BYFLX_RELEASE_PUBKEY_2_HEX__"; do
+            if grep -Fq "${placeholder}" dist/install-agent.sh dist/install-agent.ps1; then
+              echo "::error::Unreplaced placeholder ${placeholder} remained in stamped installer scripts!"
+              exit 1
+            fi
+          done
+
+          bash -n dist/install-agent.sh
+          pwsh -NoProfile -Command '
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile(
+              (Resolve-Path "dist/install-agent.ps1").Path,
+              [ref]$tokens,
+              [ref]$errors
+            )
+            if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error $_.ToString() }
+              exit 1
+            }
+            Write-Host "Stamped PowerShell AST syntax OK: dist/install-agent.ps1"
+          '
+
+      - name: Generate SHA256SUMS, manifest.json & Ed25519 signature (pure Go)
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          GITHUB_REPO: ${{ github.repository }}
+          SHOULD_SIGN: ${{ steps.signgate.outputs.should_sign }}
+          EXPECTED_PUBS: ${{ steps.signgate.outputs.expected_pubs }}
+          SIGNING_KEY: ${{ secrets.AGENT_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ "${SHOULD_SIGN}" == "true" ]]; then
+            AGENT_RELEASE_SIGNING_KEY="${SIGNING_KEY}" /tmp/sign-release \
+              -dir dist \
+              -version "${VERSION}" \
+              -repo "${GITHUB_REPO}" \
+              -expect-pub "${EXPECTED_PUBS}"
+            /tmp/sign-release \
+              -verify \
+              -manifest dist/manifest.json \
+              -sig dist/manifest.json.sig \
+              -pub "${EXPECTED_PUBS}"
+          else
+            /tmp/sign-release \
+              -dir dist \
+              -version "${VERSION}" \
+              -repo "${GITHUB_REPO}" \
+              -manifest-only
+          fi
+
+          echo "=== dist/SHA256SUMS ==="
+          cat dist/SHA256SUMS
+          echo "=== dist/manifest.json ==="
+          cat dist/manifest.json
+
+      - name: Publish GitHub Release via built-in gh CLI
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+          SHOULD_SIGN: ${{ steps.signgate.outputs.should_sign }}
+          GITHUB_REPO: ${{ github.repository }}
+          PUBKEY_1: ${{ vars.AGENT_RELEASE_PUBKEY_1 }}
+        run: |
+          set -euo pipefail
+          PUB1="$(printf '%s' "${PUBKEY_1:-}" | tr -d '[:space:]')"
+          SIG_STATUS='Offline Ed25519 Signed (`manifest.json.sig` verified)'
+          if [[ "${SHOULD_SIGN}" != "true" ]]; then
+            SIG_STATUS='Unsigned Pre-Release (testing only)'
+          fi
+
+          cat > /tmp/release-notes.md <<EOF
+          ## ByFlx Agent \`${VERSION}\`
+
+          > **接入前置要求 / Prerequisite**：已禁用无密钥自动注册。部署前请先前往 [https://byflx.com](https://byflx.com) 注册账号并获取您的 32 位 \`BYFLX_KEY\`。
+          > Keyless auto-registration is disabled. Register at [https://byflx.com](https://byflx.com) first to obtain your 32-character \`BYFLX_KEY\`.
+
+          - **Integrity / 完整性**: ${SIG_STATUS}
+          - **Release Signing PubKey (\`AGENT_RELEASE_PUBKEY_1\`)**: \`${PUB1:-not-configured}\`
+
+          ### Linux / macOS 一键安装（One-Click Install）
+          \`\`\`bash
+          curl -fsSL https://github.com/${GITHUB_REPO}/releases/download/${VERSION}/install-agent.sh | \\
+            sudo bash -s -- --server "wss://edge.byflx.com/ws/agent" --key "<YOUR_32_CHAR_BYFLX_KEY>"
+          \`\`\`
+
+          ### Windows PowerShell（管理员运行 / Run as Administrator）
+          \`\`\`powershell
+          irm https://github.com/${GITHUB_REPO}/releases/download/${VERSION}/install-agent.ps1 -OutFile install-agent.ps1
+          .\install-agent.ps1 -Server "wss://edge.byflx.com/ws/agent" -Key "<YOUR_32_CHAR_BYFLX_KEY>" -Port 49152 -OpenFirewall
+          \`\`\`
+
+          ### 远程自升级 / Remote Self-Upgrade
+          本版本附带 \`manifest.json\`、\`manifest.json.sig\` 与 \`SHA256SUMS\`，支持通过 ByFlx 用户控制台、独立管理后台或本地命令 \`byflx-agent -upgrade\` 自动执行离线 Ed25519 验签、SHA-256 校验与原子热切换升级。
+
+          ### SHA-256 Checksums
+          \`\`\`text
+          $(cat dist/SHA256SUMS)
+          \`\`\`
+          EOF
+
+          ASSETS=(
+            dist/byflx-agent-linux-amd64.tar.gz
+            dist/byflx-agent-linux-arm64.tar.gz
+            dist/byflx-agent-linux-armv7.tar.gz
+            dist/byflx-agent-darwin-amd64.tar.gz
+            dist/byflx-agent-darwin-arm64.tar.gz
+            dist/byflx-agent-windows-amd64.zip
+            dist/SHA256SUMS
+            dist/manifest.json
+            dist/install-agent.sh
+            dist/install-agent.ps1
+          )
+          if [[ -f dist/manifest.json.sig ]]; then
+            ASSETS+=(dist/manifest.json.sig)
+          fi
+
+          CREATE_FLAGS=()
+          EDIT_FLAGS=()
+          if [[ "${IS_PRERELEASE}" == "true" ]]; then
+            CREATE_FLAGS+=(--prerelease)
+            EDIT_FLAGS+=(--prerelease=true --latest=false)
+          else
+            CREATE_FLAGS+=(--latest)
+            EDIT_FLAGS+=(--prerelease=false --latest)
+          fi
+
+          if gh release view "${VERSION}" --repo "${GITHUB_REPO}" >/dev/null 2>&1; then
+            echo "Release ${VERSION} already exists — updating assets & metadata idempotently..."
+            gh release upload "${VERSION}" "${ASSETS[@]}" --repo "${GITHUB_REPO}" --clobber
+            gh release edit "${VERSION}" \
+              --repo "${GITHUB_REPO}" \
+              --title "ByFlx Agent ${VERSION}" \
+              --notes-file /tmp/release-notes.md \
+              "${EDIT_FLAGS[@]}"
+          else
+            gh release create "${VERSION}" "${ASSETS[@]}" \
+              --repo "${GITHUB_REPO}" \
+              --target "${GITHUB_SHA}" \
+              --title "ByFlx Agent ${VERSION}" \
+              --notes-file /tmp/release-notes.md \
+              "${CREATE_FLAGS[@]}"
+          fi
