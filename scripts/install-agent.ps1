@@ -12,21 +12,26 @@
 param(
   [string]$Server = $(if ($env:SERVER_URL) { $env:SERVER_URL } else { "wss://edge.byflx.com/ws/agent" }),
   [string]$Key = $(if ($env:BYFLX_KEY) { $env:BYFLX_KEY } else { $env:FLUX_KEY }),
-  [int]$Port = 49152,
-  [int]$AdvertisePort = 0,
-  [double]$DailyGB = 3,
-  [double]$MonthlyGB = 60,
-  [int]$PerTaskMB = 50,
-  [int]$MaxBwMbps = 20,
-  [int]$MinInterval = 10,
-  [ValidateSet("even", "burst")][string]$PaceMode = "burst",
-  [string]$Repo = "__BYFLX_GITHUB_REPO__",
-  [string]$Version = "latest",
+  [int]$Port = $(if ($env:LISTEN_PORT) { [int]$env:LISTEN_PORT } else { 49152 }),
+  [int]$AdvertisePort = $(if ($env:ADVERTISE_PORT) { [int]$env:ADVERTISE_PORT } else { 0 }),
+  [double]$DailyGB = $(if ($env:DAILY_LIMIT_GB) { [double]::Parse($env:DAILY_LIMIT_GB, [System.Globalization.CultureInfo]::InvariantCulture) } else { 3 }),
+  [double]$MonthlyGB = $(if ($env:MONTHLY_LIMIT_GB) { [double]::Parse($env:MONTHLY_LIMIT_GB, [System.Globalization.CultureInfo]::InvariantCulture) } else { 60 }),
+  [int]$PerTaskMB = $(if ($env:PER_TASK_LIMIT_MB) { [int]$env:PER_TASK_LIMIT_MB } else { 50 }),
+  [int]$MaxBwMbps = $(if ($env:MAX_BANDWIDTH_MBPS) { [int]$env:MAX_BANDWIDTH_MBPS } else { 20 }),
+  [int]$MinInterval = $(if ($env:MIN_INTERVAL_SEC) { [int]$env:MIN_INTERVAL_SEC } else { 10 }),
+  [int]$ResetDay = $(if ($env:MONTHLY_RESET_DAY) { [int]$env:MONTHLY_RESET_DAY } else { 1 }),
+  [ValidateSet("even", "burst")][string]$PaceMode = $(if ($env:PACE_MODE) { $env:PACE_MODE.ToLowerInvariant() } else { "burst" }),
+  [string]$TlsCert = $(if ($env:TLS_CERT_FILE) { $env:TLS_CERT_FILE } else { "" }),
+  [string]$TlsKey = $(if ($env:TLS_KEY_FILE) { $env:TLS_KEY_FILE } else { "" }),
+  [string]$Repo = $(if ($env:BYFLX_GITHUB_REPO) { $env:BYFLX_GITHUB_REPO } else { "__BYFLX_GITHUB_REPO__" }),
+  [string]$Version = $(if ($env:BYFLX_VERSION) { $env:BYFLX_VERSION } else { "latest" }),
   [string]$Mirror = $(if ($env:GITHUB_MIRROR) { $env:GITHUB_MIRROR } else { "" }),
   [string]$ReleasePubKey = $(if ($env:BYFLX_RELEASE_PUBKEY_HEX) { $env:BYFLX_RELEASE_PUBKEY_HEX } else { "__BYFLX_RELEASE_PUBKEY_HEX__" }),
   [string]$ReleasePubKey2 = $(if ($env:BYFLX_RELEASE_PUBKEY_2_HEX) { $env:BYFLX_RELEASE_PUBKEY_2_HEX } else { "__BYFLX_RELEASE_PUBKEY_2_HEX__" }),
   [string]$InstallDir = "$env:ProgramData\ByFlx\bin",
-  [string]$DataDir = "$env:ProgramData\ByFlx\data",
+  [string]$DataDir = $(if ($env:DATA_DIR) { $env:DATA_DIR } else { "$env:ProgramData\ByFlx\data" }),
+  [switch]$ExplicitLimits,
+  [switch]$Dev,
   [switch]$OpenFirewall,
   [switch]$NoRemoteUpgrade,
   [switch]$Upgrade,
@@ -119,6 +124,8 @@ Assert-SafeParam -Name "ReleasePubKey" -Value $ReleasePubKey
 Assert-SafeParam -Name "ReleasePubKey2" -Value $ReleasePubKey2
 Assert-SafeParam -Name "InstallDir" -Value $InstallDir -AllowSpaces
 Assert-SafeParam -Name "DataDir" -Value $DataDir -AllowSpaces
+Assert-SafeParam -Name "TlsCert" -Value $TlsCert -AllowSpaces
+Assert-SafeParam -Name "TlsKey" -Value $TlsKey -AllowSpaces
 
 if ($Repo -notmatch '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$') {
   throw "Invalid -Repo: expected owner/repo format (got $Repo)."
@@ -137,13 +144,44 @@ if (-not [string]::IsNullOrWhiteSpace($ReleasePubKey2) -and ($ReleasePubKey2 -no
 }
 
 $InstallDir = [System.IO.Path]::GetFullPath($InstallDir)
-$DataDir = [System.IO.Path]::GetFullPath($DataDir)
+function Get-NormalizedTaskPath([string]$PathValue) {
+  if ([string]::IsNullOrWhiteSpace($PathValue)) { return "" }
+  $FullPath = [System.IO.Path]::GetFullPath($PathValue)
+  $Trimmed = $FullPath.TrimEnd('\', '/')
+  if ($Trimmed -match '^[A-Za-z]:$') { return "$Trimmed\" }
+  return $Trimmed
+}
+
+function ConvertTo-QuotedTaskPath([string]$PathValue) {
+  # Double trailing backslashes for a quoted drive root (e.g. "C:\\").
+  return '"' + ($PathValue -replace '(\\+)$', '$1$1') + '"'
+}
+
+$DataDir = Get-NormalizedTaskPath $DataDir
+$TlsCert = Get-NormalizedTaskPath $TlsCert
+$TlsKey = Get-NormalizedTaskPath $TlsKey
 $BinPath = Join-Path $InstallDir "byflx-agent.exe"
+
+if ($DailyGB -lt 0) { throw "DailyGB must be >= 0 (0 = unlimited)." }
+if ($MonthlyGB -lt 0) { throw "MonthlyGB must be >= 0 (0 = unlimited)." }
+if ($PerTaskMB -lt 1) { throw "PerTaskMB must be >= 1." }
+if ($MaxBwMbps -lt 0) { throw "MaxBwMbps must be >= 0 (0 = unlimited)." }
+if ($MinInterval -lt 0) { throw "MinInterval must be >= 0." }
+if ($ResetDay -lt 1 -or $ResetDay -gt 28) { throw "ResetDay must be between 1 and 28." }
 
 if ($AdvertisePort -lt 0 -or ($AdvertisePort -gt 0 -and ($AdvertisePort -lt 1024 -or $AdvertisePort -gt 65535))) {
   throw "AdvertisePort must be 0 (inherit -Port) or between 1024 and 65535."
 }
-if ($AdvertisePort -eq 0) { $AdvertisePort = $Port }
+if ($Port -eq 0) {
+  if ($PSBoundParameters.ContainsKey("AdvertisePort") -and $AdvertisePort -ne 0) {
+    Write-Warn "-Port 0 (NAT mode) overrides -AdvertisePort $AdvertisePort -> 0."
+  }
+  $AdvertisePort = 0
+} elseif ($PSBoundParameters.ContainsKey("Port") -and -not $PSBoundParameters.ContainsKey("AdvertisePort")) {
+  $AdvertisePort = $Port
+} elseif ($AdvertisePort -eq 0) {
+  $AdvertisePort = $Port
+}
 
 function Stop-ByFlxAgent {
   if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
@@ -188,8 +226,21 @@ if ($Uninstall -or $Purge) {
 if (-not $Upgrade -and [string]::IsNullOrWhiteSpace($Server)) {
   throw "Missing -Server <wss://your-domain/ws/agent>."
 }
-if (-not $Upgrade -and ($Server -notmatch '^(wss://|ws://(127\.0\.0\.1|localhost)(:|/))')) {
-  throw "Invalid -Server URL: must use wss:// (or loopback ws://127.0.0.1 / ws://localhost for local dev)."
+if (-not $Upgrade) {
+  $ServerUri = $null
+  if (-not [Uri]::TryCreate($Server, [UriKind]::Absolute, [ref]$ServerUri) -or
+      [string]::IsNullOrWhiteSpace($ServerUri.Host) -or $ServerUri.UserInfo -or $ServerUri.Fragment -or
+      ($ServerUri.Scheme -ne "wss" -and -not ($Dev -and $ServerUri.Scheme -eq "ws" -and $ServerUri.IsLoopback))) {
+    throw "Invalid -Server URL: use wss://, or explicitly set -Dev for loopback ws://."
+  }
+} else {
+  $ExistingTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+  foreach ($ExistingAction in $ExistingTask.Actions) {
+    if ($ExistingAction.Arguments -match '(?:^|\s)-server\s+"?ws://' -and
+        $ExistingAction.Arguments -notmatch '(?:^|\s)-dev(?:=true)?(?:\s|$)') {
+      throw "The existing task uses ws:// without -dev. Reinstall with -Dev for loopback development, or supply a wss:// URL."
+    }
+  }
 }
 if (-not $Upgrade) {
   $TrimmedKey = if ($null -ne $Key) { $Key.Trim() } else { "" }
@@ -236,7 +287,14 @@ if (-not [string]::IsNullOrWhiteSpace($Mirror)) {
   $BaseUrl = "$($Mirror.TrimEnd('/'))/$BaseUrl"
 }
 
-$Asset = "byflx-agent-windows-amd64.zip"
+# PROCESSOR_ARCHITEW6432 gives the host architecture when using a 32-bit shell.
+$HostArch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+$Platform = switch ($HostArch) {
+  'AMD64' { 'windows-amd64' }
+  'ARM64' { 'windows-arm64' }
+  default { throw "Unsupported Windows architecture: $HostArch. Use a 64-bit Windows host." }
+}
+$Asset = "byflx-agent-$Platform.zip"
 $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("byflx-" + [System.Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $TmpDir | Out-Null
 
@@ -492,10 +550,10 @@ function Join-ByteArrays([byte[]]$First, [byte[]]$Second) {
     }
     Write-Info "Offline Ed25519 manifest.json.sig verified."
     $manifestObj = Get-Content -Path $ManifestPath -Raw | ConvertFrom-Json
-    if ($null -eq $manifestObj.assets -or $null -eq $manifestObj.assets."windows-amd64" -or [string]::IsNullOrWhiteSpace($manifestObj.assets."windows-amd64".sha256)) {
-      throw "Signed manifest.json does not contain a valid SHA-256 entry for windows-amd64."
+    if ($null -eq $manifestObj.assets -or $null -eq $manifestObj.assets.$Platform -or ($manifestObj.assets.$Platform.sha256 -notmatch '^[0-9a-fA-F]{64}$')) {
+      throw "Signed manifest.json does not contain a valid SHA-256 entry for $Platform."
     }
-    $ExpectedHash = $manifestObj.assets."windows-amd64".sha256.ToLowerInvariant()
+    $ExpectedHash = $manifestObj.assets.$Platform.sha256.ToLowerInvariant()
   } else {
     $ExpectedLine = Get-Content $SumsPath | Where-Object { $_ -match "\s+\*?$([regex]::Escape($Asset))$" } | Select-Object -First 1
     if (-not $ExpectedLine) { throw "Checksum entry for $Asset not found in SHA256SUMS." }
@@ -503,7 +561,7 @@ function Join-ByteArrays([byte[]]$First, [byte[]]$Second) {
     if (Test-Path $ManifestPath) {
       try {
         $manifestObj = Get-Content -Path $ManifestPath -Raw | ConvertFrom-Json
-        $mHash = $manifestObj.assets."windows-amd64".sha256.ToLowerInvariant()
+        $mHash = $manifestObj.assets.$Platform.sha256.ToLowerInvariant()
         if ($mHash -and $mHash -ne $ExpectedHash) {
           throw "SHA-256 mismatch between SHA256SUMS and manifest.json!"
         }
@@ -537,6 +595,11 @@ function Join-ByteArrays([byte[]]$First, [byte[]]$Second) {
 }
 
 if ($Upgrade) {
+  $configKeys = @("Server", "Key", "Port", "AdvertisePort", "DailyGB", "MonthlyGB", "PerTaskMB", "MaxBwMbps", "MinInterval", "ResetDay", "PaceMode", "TlsCert", "TlsKey", "Dev", "ExplicitLimits", "NoRemoteUpgrade", "OpenFirewall")
+  $passedConfigKeys = @($configKeys | Where-Object { $PSBoundParameters.ContainsKey($_) })
+  if ($passedConfigKeys.Count -gt 0) {
+    Write-Warn "-Upgrade only upgrades the binary in-place; config parameters ($($passedConfigKeys -join ', ')) are not applied to the existing scheduled task. Re-run without -Upgrade to update configuration."
+  }
   if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
     Start-ScheduledTask -TaskName $TaskName
     Write-Info "Restarted scheduled task $TaskName."
@@ -585,7 +648,53 @@ if (Test-Path "Registry::HKEY_USERS\S-1-5-19\Environment") {
   Set-ItemProperty -Path "Registry::HKEY_USERS\S-1-5-19\Environment" -Name "GOMEMLIMIT" -Value "140MiB" -Type String
 }
 
-$ArgList = "-server `"$Server`" -port $Port -advertise-port $AdvertisePort -data-dir `"$DataDir`" -github-repo `"$Repo`" -daily-gb $DailyGB -monthly-gb $MonthlyGB -per-task-mb $PerTaskMB -max-bw-mbps $MaxBwMbps -min-interval $MinInterval -pace-mode $PaceMode -allow-remote-upgrade=$AllowRemote"
+# Format all numeric/float arguments using InvariantCulture so non-English locales (e.g. de-DE/fr-FR) never emit comma decimals
+$InvCulture = [System.Globalization.CultureInfo]::InvariantCulture
+$PortStr = $Port.ToString($InvCulture)
+$AdvertisePortStr = $AdvertisePort.ToString($InvCulture)
+$DailyGBStr = $DailyGB.ToString($InvCulture)
+$MonthlyGBStr = $MonthlyGB.ToString($InvCulture)
+$PerTaskMBStr = $PerTaskMB.ToString($InvCulture)
+$MaxBwMbpsStr = $MaxBwMbps.ToString($InvCulture)
+$MinIntervalStr = $MinInterval.ToString($InvCulture)
+$ResetDayStr = $ResetDay.ToString($InvCulture)
+
+$HasExplicitLimits = $ExplicitLimits.IsPresent -or
+  $PSBoundParameters.ContainsKey("DailyGB") -or
+  $PSBoundParameters.ContainsKey("MonthlyGB") -or
+  $PSBoundParameters.ContainsKey("PerTaskMB") -or
+  $PSBoundParameters.ContainsKey("MaxBwMbps") -or
+  $PSBoundParameters.ContainsKey("MinInterval") -or
+  $PSBoundParameters.ContainsKey("ResetDay") -or
+  $PSBoundParameters.ContainsKey("PaceMode")
+
+$ArgParts = @(
+  "-server `"$Server`"",
+  "-port $PortStr",
+  "-advertise-port $AdvertisePortStr",
+  "-data-dir $(ConvertTo-QuotedTaskPath $DataDir)",
+  "-github-repo `"$Repo`"",
+  "-daily-gb $DailyGBStr",
+  "-monthly-gb $MonthlyGBStr",
+  "-per-task-mb $PerTaskMBStr",
+  "-max-bw-mbps $MaxBwMbpsStr",
+  "-min-interval $MinIntervalStr",
+  "-reset-day $ResetDayStr",
+  "-pace-mode $PaceMode",
+  "-allow-remote-upgrade=$AllowRemote"
+)
+if (-not [string]::IsNullOrWhiteSpace($TlsCert)) {
+  $ArgParts += "-tls-cert $(ConvertTo-QuotedTaskPath $TlsCert)"
+}
+if (-not [string]::IsNullOrWhiteSpace($TlsKey)) {
+  $ArgParts += "-tls-key $(ConvertTo-QuotedTaskPath $TlsKey)"
+}
+if ($HasExplicitLimits) {
+  $ArgParts += "-explicit-limits"
+}
+$ArgList = $ArgParts -join " "
+if ($Dev) { $ArgList += " -dev" }
+
 $Action = New-ScheduledTaskAction -Execute $BinPath -Argument $ArgList -WorkingDirectory $DataDir
 $Trigger = New-ScheduledTaskTrigger -AtStartup
 # Use locale-independent well-known SID S-1-5-19 (NT AUTHORITY\LOCAL SERVICE) so Chinese/localized Windows works identically

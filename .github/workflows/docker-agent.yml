@@ -1,0 +1,108 @@
+name: Agent Docker image
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agent-docker-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+          cache-dependency-path: |
+            pkg/protocol/go.sum
+            agent/go.sum
+      - name: Test Agent and wire protocol
+        run: |
+          set -euo pipefail
+          (cd pkg/protocol && go test ./...)
+          (cd agent && go test ./...)
+      - name: Build metadata
+        id: build
+        env:
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          echo "image=ghcr.io/${REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+          version="dev-${GITHUB_SHA:0:12}"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9]+(\.[A-Za-z0-9]+)*)?$ ]]
+            version="$GITHUB_REF_NAME"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - name: Build and test native image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: byflx-agent:smoke
+          cache-from: type=gha
+          build-args: |
+            VERSION=${{ steps.build.outputs.version }}
+            GIT_COMMIT=${{ github.sha }}
+            GITHUB_REPO=${{ github.repository }}
+      - name: Check non-root startup and named volume
+        run: |
+          set -euo pipefail
+          docker run --rm byflx-agent:smoke -version
+          docker volume create byflx-agent-smoke >/dev/null
+          trap 'docker rm -f byflx-agent-smoke >/dev/null 2>&1 || true; docker volume rm byflx-agent-smoke >/dev/null' EXIT
+          docker run -d --name byflx-agent-smoke --network none --read-only \
+            -v byflx-agent-smoke:/data -e BYFLX_KEY=byflxAAAAAAAAAAAAAAAAAAAAAAAAAAA \
+            byflx-agent:smoke -port 0
+          for i in {1..15}; do
+            if docker cp byflx-agent-smoke:/data/fluxnet.key "$RUNNER_TEMP/byflx-agent-smoke.key" 2>/dev/null; then
+              rm -f -- "$RUNNER_TEMP/byflx-agent-smoke.key"
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs byflx-agent-smoke
+          exit 1
+      - uses: docker/login-action@v3
+        if: github.event_name == 'push'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/metadata-action@v5
+        id: metadata
+        with:
+          images: ${{ steps.build.outputs.image }}
+          flavor: latest=auto
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{raw}}
+            type=sha
+      - name: Publish multi-platform image to GHCR
+        if: github.event_name == 'push'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
+          push: true
+          tags: ${{ steps.metadata.outputs.tags }}
+          labels: ${{ steps.metadata.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            VERSION=${{ steps.build.outputs.version }}
+            GIT_COMMIT=${{ github.sha }}
+            GITHUB_REPO=${{ github.repository }}

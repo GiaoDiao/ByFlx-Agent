@@ -72,7 +72,7 @@ jobs:
           '
 
   build-release:
-    name: Build, Sign & Publish 6-Platform Release
+    name: Build, Sign & Publish Native Release
     needs: test-agent
     runs-on: ubuntu-latest
     permissions:
@@ -190,7 +190,7 @@ jobs:
             fi
           fi
 
-      - name: Cross-compile static Agent binaries (6 platforms)
+      - name: Cross-compile static Agent binaries
         env:
           VERSION: ${{ steps.meta.outputs.version }}
           GIT_COMMIT: ${{ steps.meta.outputs.commit }}
@@ -235,21 +235,21 @@ jobs:
           build_tar linux amd64 "" linux-amd64
           build_tar linux arm64 "" linux-arm64
           build_tar linux arm "7" linux-armv7
+          build_tar linux 386 "" linux-386
+          build_tar linux riscv64 "" linux-riscv64
           build_tar darwin amd64 "" darwin-amd64
           build_tar darwin arm64 "" darwin-arm64
 
-          mkdir -p dist/stage-windows-amd64
-          echo "Building byflx-agent (windows-amd64)..."
-          (
-            cd agent
-            CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
-              go build -trimpath -ldflags "${LDFLAGS}" -o "../dist/stage-windows-amd64/byflx-agent.exe" ./cmd/agent
-          )
-          (
-            cd dist/stage-windows-amd64
-            zip -q "../byflx-agent-windows-amd64.zip" byflx-agent.exe
-          )
-          rm -rf dist/stage-windows-amd64
+          for arch in amd64 arm64; do
+            stage="dist/stage-windows-$arch"
+            mkdir -p "$stage"
+            (
+              cd agent
+              CGO_ENABLED=0 GOOS=windows GOARCH="$arch" \
+                go build -trimpath -ldflags "$LDFLAGS" -o "../$stage/byflx-agent.exe" ./cmd/agent
+            )
+            (cd "$stage" && zip -q "../byflx-agent-windows-$arch.zip" byflx-agent.exe)
+          done
 
       - name: Stamp installer scripts (repo & release pubkeys)
         env:
@@ -363,8 +363,20 @@ jobs:
 
           ### Linux / macOS 一键安装（One-Click Install）
           \`\`\`bash
-          curl -fsSL https://github.com/${GITHUB_REPO}/releases/download/${VERSION}/install-agent.sh | \\
-            sudo bash -s -- --server "wss://edge.byflx.com/ws/agent" --key "<YOUR_32_CHAR_BYFLX_KEY>"
+          (
+            if [ "\$(id -u)" -eq 0 ]; then
+              set -- bash
+            else
+              command -v sudo >/dev/null 2>&1 || { echo "Run as root or install sudo." >&2; exit 1; }
+              set -- sudo bash
+            fi
+            installer=\$(mktemp) || exit 1
+            trap 'rm -f -- "\$installer"' EXIT
+            curl -fsSL --proto '=https' --proto-redir '=https' -o "\$installer" \\
+              'https://github.com/${GITHUB_REPO}/releases/download/${VERSION}/install-agent.sh' &&
+              "\$@" "\$installer" --server 'wss://edge.byflx.com/ws/agent' \\
+                --version '${VERSION}' --key '<YOUR_32_CHAR_BYFLX_KEY>'
+          )
           \`\`\`
 
           ### Windows PowerShell（管理员运行 / Run as Administrator）
@@ -386,9 +398,12 @@ jobs:
             dist/byflx-agent-linux-amd64.tar.gz
             dist/byflx-agent-linux-arm64.tar.gz
             dist/byflx-agent-linux-armv7.tar.gz
+            dist/byflx-agent-linux-386.tar.gz
+            dist/byflx-agent-linux-riscv64.tar.gz
             dist/byflx-agent-darwin-amd64.tar.gz
             dist/byflx-agent-darwin-arm64.tar.gz
             dist/byflx-agent-windows-amd64.zip
+            dist/byflx-agent-windows-arm64.zip
             dist/SHA256SUMS
             dist/manifest.json
             dist/install-agent.sh

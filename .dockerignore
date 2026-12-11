@@ -1,0 +1,15 @@
+**
+!agent/
+!agent/**
+!pkg/
+!pkg/protocol/
+!pkg/protocol/**
+**/.env*
+**/agent.env
+**/data
+**/*.key
+**/*.pem
+**/*.pfx
+**/*.p12
+**/*.log
+**/*.exe

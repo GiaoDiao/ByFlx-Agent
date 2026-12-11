@@ -62,6 +62,7 @@ func main() {
 		resetDay       = flag.Int("reset-day", envInt("MONTHLY_RESET_DAY", 1), "Monthly quota billing reset day (1-28)")
 		overheadFactor = flag.Float64("overhead-factor", envFloat("QUOTA_OVERHEAD_FACTOR", quota.DefaultOverheadFactor), "L2-L4/TLS wire overhead multiplier for quota accounting (1.00-1.50)")
 		paceMode       = flag.String("pace-mode", envOr("PACE_MODE", "burst"), "Initial pace mode (burst | even)")
+		explicitLimits = flag.Bool("explicit-limits", envBool("EXPLICIT_LOCAL_LIMITS", false), "Mark startup local limits/pace as explicit install overrides (takes priority over account FleetPolicy)")
 		geoHint        = flag.String("geo-hint", os.Getenv("GEO_HINT"), "Optional city geo hint for local dev")
 	)
 	flag.Parse()
@@ -140,15 +141,21 @@ func main() {
 	const giB = 1024 * 1024 * 1024
 	const miB = 1024 * 1024
 	detectedTZ := wsclient.DetectIANATimezone()
+	effResetDay := *resetDay
+	if effResetDay < 1 || effResetDay > 28 {
+		effResetDay = 1
+	}
+	normalizedPace := normalizePaceMode(*paceMode)
 	localLimits := protocol.LocalLimits{
 		QuotaTimezone:          detectedTZ,
-		MinTaskIntervalSec:     *minInterval,
+		MinTaskIntervalSec:     max(*minInterval, 0),
 		LimitPerTaskBytes:      uint64(max(*perTaskMB, 1)) * miB,
 		LimitDailyBytes:        uint64(max(*dailyGB, 0) * giB),
 		LimitMonthlyBytes:      uint64(max(*monthlyGB, 0) * giB),
-		MonthlyResetDay:        *resetDay,
-		BandwidthThresholdMbps: *maxBwMbps,
+		MonthlyResetDay:        effResetDay,
+		BandwidthThresholdMbps: max(*maxBwMbps, 0),
 	}
+	isExplicitLimits := hasExplicitLocalLimits(*explicitLimits, *dailyGB, *monthlyGB, *perTaskMB, *maxBwMbps, *minInterval, effResetDay, normalizedPace)
 
 	q := quota.NewGuardWithOptions(*dataDir, localLimits, quota.Options{OverheadFactor: *overheadFactor})
 
@@ -165,7 +172,9 @@ func main() {
 	defer tr.Close()
 
 	effAdvPort := *advertisePort
-	if effAdvPort <= 0 {
+	if actualPort == 0 {
+		effAdvPort = 0
+	} else if effAdvPort <= 0 {
 		effAdvPort = actualPort
 	}
 	ipStack := wsclient.DetectIPStack()
@@ -179,26 +188,28 @@ func main() {
 		id.NodeID[:8], Version, actualPort, effAdvPort, ipStack, installMode, runAsRoot, *allowRemoteUpgrade, *githubRepo)
 
 	cli := wsclient.NewClient(wsclient.Config{
-		ServerURL:          *serverURL,
-		FluxToken:          key,
-		DataDir:            *dataDir,
-		ListenPort:         actualPort,
-		AdvertisePort:      effAdvPort,
-		ListenHost:         *listenHost,
-		AdvertiseHost:      *advertiseHost,
-		IPStack:            ipStack,
-		Version:            Version,
-		InstallMode:        installMode,
-		RunAsRoot:          runAsRoot,
-		PaceMode:           *paceMode,
-		Timezone:           detectedTZ,
-		GeoHint:            *geoHint,
-		GitHubRepo:         *githubRepo,
-		CoordPubKeyPin:     *coordPubKeyPin,
-		CoordProbeIPs:      splitCSV(*coordProbeIPs),
-		AllowRemoteUpgrade: *allowRemoteUpgrade,
-		DevMode:            effectiveDev,
-		LocalLimits:        localLimits,
+		ServerURL:             *serverURL,
+		FluxToken:             key,
+		DataDir:               *dataDir,
+		ListenPort:            actualPort,
+		AdvertisePort:         effAdvPort,
+		ListenHost:            *listenHost,
+		AdvertiseHost:         *advertiseHost,
+		IPStack:               ipStack,
+		Version:               Version,
+		InstallMode:           installMode,
+		RunAsRoot:             runAsRoot,
+		PaceMode:              normalizedPace,
+		Timezone:              detectedTZ,
+		GeoHint:               *geoHint,
+		GitHubRepo:            *githubRepo,
+		CoordPubKeyPin:        *coordPubKeyPin,
+		CoordProbeIPs:         splitCSV(*coordProbeIPs),
+		AllowRemoteUpgrade:    *allowRemoteUpgrade,
+		DevMode:               effectiveDev,
+		LocalLimits:           localLimits,
+		ExplicitLocalLimits:   isExplicitLimits,
+		ExplicitQuotaTimezone: strings.TrimSpace(os.Getenv("TZ")) != "",
 	}, id, q, tr)
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -242,6 +253,26 @@ func splitCSV(raw string) []string {
 		}
 	}
 	return out
+}
+
+func normalizePaceMode(raw string) string {
+	if strings.EqualFold(strings.TrimSpace(raw), "even") {
+		return "even"
+	}
+	return "burst"
+}
+
+func hasExplicitLocalLimits(explicitFlag bool, dailyGB, monthlyGB float64, perTaskMB, maxBwMbps, minInterval, resetDay int, paceMode string) bool {
+	if explicitFlag {
+		return true
+	}
+	return dailyGB != 3.0 ||
+		monthlyGB != 60.0 ||
+		perTaskMB != 50 ||
+		maxBwMbps != 20 ||
+		minInterval != 10 ||
+		resetDay != 1 ||
+		normalizePaceMode(paceMode) != "burst"
 }
 
 func envBool(k string, def bool) bool {

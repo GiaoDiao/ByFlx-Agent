@@ -10,49 +10,54 @@ Official public release repository for **ByFlx Agent** (`byflx.com`) — lightwe
 
 ## 一键安装 / Quick Install
 
-### Linux / macOS（非 Root systemd 沙箱运行）
+### Linux / macOS
+
+从 GitHub Release 下载与你的二进制版本对应的安装器。在 root 终端执行，普通账号可用 sudo bash 执行最后一步。
 
 ```bash
-curl -fsSL https://github.com/GiaoDiao/ByFlx-Agent/releases/latest/download/install-agent.sh | \
-  sudo bash -s -- --server "wss://edge.byflx.com/ws/agent" --key "<YOUR_32_CHAR_BYFLX_KEY>"
+curl -fsSL --proto '=https' --proto-redir '=https' \
+  https://github.com/GiaoDiao/ByFlx-Agent/releases/latest/download/install-agent.sh -o install-agent.sh &&
+  bash ./install-agent.sh --key '<YOUR_32_CHAR_BYFLX_KEY>' --port 49152
 ```
 
-常用可选参数：
-- `--port 49152`：入站 TLS 数据面端口（设为 `0` 进入纯出站 NAT 模式）
-- `--open-firewall`：自动放行 `ufw` / `firewalld` 对应 TCP 端口
-- `--daily-gb 3 --monthly-gb 60 --max-bw-mbps 20`：本地硬配额与带宽上限
-- `--upgrade`：无损热升级二进制（保留现有密钥与配置）
-- `--uninstall` / `--purge`：卸载服务（`--purge` 同时清除配置与密钥）
+支持 systemd 的 Linux 会自动启动低权限服务。Alpine/OpenRC、其他无 systemd 的 Linux 以及 macOS 可用 `/opt/byflx/agent run` 前台启动，Ctrl+C 停止。要后台常驻，可以在支持 Linux 容器的 Docker 主机上运行 Compose。
 
-### Windows（PowerShell 管理员运行，LocalService 低权后台任务）
+全新安装目录为 `/opt/byflx`。systemd 可以用 `./agent start`、`./agent stop`、`./agent restart`、`./agent status` 和 `./agent logs --follow` 管理。`./agent uninstall` 保留节点身份，`./agent purge` 同时清除配置和节点数据。
+
+### Windows
+
+在管理员 PowerShell 中运行。安装器按系统架构选择 x64 或 ARM64 工件，并通过计划任务运行。
 
 ```powershell
-irm https://github.com/GiaoDiao/ByFlx-Agent/releases/latest/download/install-agent.ps1 -OutFile install-agent.ps1
-.\install-agent.ps1 -Server "wss://edge.byflx.com/ws/agent" -Key "<YOUR_32_CHAR_BYFLX_KEY>" -Port 49152 -OpenFirewall
+Invoke-WebRequest -UseBasicParsing https://github.com/GiaoDiao/ByFlx-Agent/releases/latest/download/install-agent.ps1 -OutFile install-agent.ps1
+.\install-agent.ps1 -Server 'wss://edge.byflx.com/ws/agent' -Key '<YOUR_32_CHAR_BYFLX_KEY>' -Port 49152 -OpenFirewall
 ```
 
----
+### Docker / Docker Compose
 
-## 支持平台与产物 / Supported Platforms & Release Artifacts
+镜像发布在 [GitHub Container Registry](https://github.com/GiaoDiao/ByFlx-Agent/pkgs/container/byflx-agent)。Linux 主机和启用 Linux 容器的 Windows/macOS Docker Desktop 都可以通过 Compose 部署。宿主机需要 Docker Engine 或 Docker Desktop，以及 Compose v2。
 
-每次发布均通过 GitHub Actions 自动构建 6 平台纯静态二进制（`CGO_ENABLED=0`），并附带完整的完整性校验文件：
+已有 `install-agent.sh` 时，在 Linux 或 macOS 上使用 `--docker`，安装目录为 `/opt/byflx/docker`，管理入口仍是 `/opt/byflx/agent`。
 
-| Platform | Archive |
-| --- | --- |
-| Linux x86_64 | `byflx-agent-linux-amd64.tar.gz` |
-| Linux ARM64 | `byflx-agent-linux-arm64.tar.gz` |
-| Linux ARMv7 | `byflx-agent-linux-armv7.tar.gz` |
-| macOS Intel | `byflx-agent-darwin-amd64.tar.gz` |
-| macOS Apple Silicon | `byflx-agent-darwin-arm64.tar.gz` |
-| Windows x86_64 | `byflx-agent-windows-amd64.zip` |
+```bash
+bash ./install-agent.sh --docker --key '<YOUR_32_CHAR_BYFLX_KEY>' --port 49152
+/opt/byflx/agent status
+```
 
-附加安全与安装产物：
-- `SHA256SUMS`：全部 6 平台归档的 SHA-256 摘要清单
-- `manifest.json`：机器可读的跨平台版本与哈希元数据
-- `manifest.json.sig`：离线 Ed25519 私钥签发的域隔离签名（域前缀 `BYTETIDE_AGENT_MANIFEST_V1:`）
-- `install-agent.sh` / `install-agent.ps1`：发布时已自动注入仓库地址与官方验签公钥的一键安装脚本
+也可以使用仓库的 `compose.yaml`。在同目录创建 `agent.env`，填入 `BYFLX_KEY=<YOUR_32_CHAR_BYFLX_KEY>`，Linux/macOS 建议设为 `0600`。随后运行 `docker compose up -d`。容器以 UID 10001 运行，节点身份保存在命名卷。`docker compose pull && docker compose up -d` 更新镜像，`docker compose down` 停止并保留身份。
 
----
+`--port 0` 以纯出站方式安装。桥接模式开放端口后，还要放行宿主机防火墙和云安全组。网页若修改容器监听端口，需要同步修改 Docker 的端口映射并重建容器。配置 `BYFLX_AGENT_IMAGE` 可固定镜像版本。
+
+## 支持平台
+
+| 运行方式 | 支持的架构 | 安装入口 |
+| --- | --- | --- |
+| Linux 原生 | x86_64、ARM64、ARMv7、x86 32 位、RISC-V 64 位 | Bash |
+| macOS 原生 | Intel、Apple Silicon | Bash |
+| Windows 原生 | x64、ARM64 | PowerShell |
+| Docker Linux 镜像 | amd64、arm64、arm/v7 | Docker Compose |
+
+原生发布保留 `manifest.json`、`SHA256SUMS` 和正式版 Ed25519 签名。未提供 BSD、Android、iOS、Windows 32 位或 ARMv6 原生工件。
 
 ## 远程自升级与离线验签 / Remote Self-Upgrade & Verification
 
@@ -90,17 +95,6 @@ go run ./cmd/sign-release -keygen -key-out release-signing.key -pub-out release-
    - Value: `release-signing.pub` 文件中的 64 位十六进制公钥
    - （可选密钥轮换时新增 `AGENT_RELEASE_PUBKEY_2`，填入下一代公钥）
 
-### 3. 从主仓同步并推送 Tag 自动发版
+### 3. 提交与发布
 
-在主研发仓执行同步脚本，确认测试与变更无误后提交并推送 `vX.Y.Z` tag，GitHub Actions 将自动完成测试、6 平台编译、Ed25519 签名/反向自验签并发布 GitHub Release（同时自动更新 `releases/latest`）：
-
-```powershell
-# 仅同步与本地实测（不提交、不推送）
-powershell -ExecutionPolicy Bypass -File scripts/sync-agent-release.ps1
-
-# 确认无误后在 ByFlxAgent 仓库提交并打 tag 推送（示例 v1.8.0）
-git -C "../ByFlxAgent" add -A
-git -C "../ByFlxAgent" commit -m "release: v1.8.0"
-git -C "../ByFlxAgent" tag -a v1.8.0 -m "ByFlx Agent v1.8.0"
-git -C "../ByFlxAgent" push origin main v1.8.0
-```
+推送 `main` 后，GitHub Actions 自动测试、构建并推送 `ghcr.io/giaodiao/byflx-agent:main` 和对应的 `sha-*` 镜像。推送正式版本标签会额外发布版本镜像和 `latest`，并触发签名后的原生 GitHub Release。预发行标签保留自己的镜像标签。若 GHCR 将首次创建的包设为私有，在 Package settings 将可见性设置为 Public 后即可匿名拉取。

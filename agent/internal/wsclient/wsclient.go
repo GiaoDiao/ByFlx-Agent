@@ -3,15 +3,18 @@ package wsclient
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	mrand "math/rand/v2"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,7 +30,10 @@ import (
 )
 
 const (
-	pendingReceiptsFilename = "pending_receipts.json"
+	pendingReceiptsFilename    = "pending_receipts.json"
+	localLimitsHashFilename    = ".local_limits.sha256"
+	localLimitsPendingFilename = ".local_limits.pending"
+	localLimitsHashVersion     = "v2:"
 
 	defaultReconnectBaseDelay = 1 * time.Second
 	defaultReconnectMaxDelay  = 30 * time.Second
@@ -41,26 +47,28 @@ const (
 )
 
 type Config struct {
-	ServerURL          string
-	FluxToken          string
-	DataDir            string
-	ListenPort         int
-	AdvertisePort      int
-	ListenHost         string
-	AdvertiseHost      string
-	IPStack            string
-	Version            string
-	InstallMode        string
-	RunAsRoot          bool
-	PaceMode           string
-	Timezone           string
-	GeoHint            string
-	GitHubRepo         string
-	CoordPubKeyPin     string
-	CoordProbeIPs      []string
-	AllowRemoteUpgrade bool
-	DevMode            bool
-	LocalLimits        protocol.LocalLimits
+	ServerURL             string
+	FluxToken             string
+	DataDir               string
+	ListenPort            int
+	AdvertisePort         int
+	ListenHost            string
+	AdvertiseHost         string
+	IPStack               string
+	Version               string
+	InstallMode           string
+	RunAsRoot             bool
+	PaceMode              string
+	Timezone              string
+	GeoHint               string
+	GitHubRepo            string
+	CoordPubKeyPin        string
+	CoordProbeIPs         []string
+	AllowRemoteUpgrade    bool
+	DevMode               bool
+	LocalLimits           protocol.LocalLimits
+	ExplicitLocalLimits   bool
+	ExplicitQuotaTimezone bool
 
 	// Optional WS keepalive tuning (zero values use hardened defaults: Ping 25s, Pong timeout 10s, Read timeout 60s).
 	PingInterval     time.Duration
@@ -78,23 +86,28 @@ type Client struct {
 	recvBusy  atomic.Bool
 	upgrading atomic.Bool
 
-	stateMu        sync.RWMutex
-	listenPort     int
-	advertisePort  int
-	reachability   string
-	lastProbeOK    bool
-	probeError     string
-	portError      string
-	clockSkewSec   int64
-	coordPubHex    string
-	secPolicy      protocol.AgentRuntimeSecurity
+	stateMu          sync.RWMutex
+	listenPort       int
+	advertisePort    int
+	reachability     string
+	lastProbeOK      bool
+	probeError       string
+	portError        string
+	clockSkewSec     int64
+	coordPubHex      string
+	secPolicy        protocol.AgentRuntimeSecurity
+	localConfigHash  string
+	syncedConfigHash string
 
 	receiptMu       sync.Mutex
 	pendingReceipts map[string]protocol.ReceiptSubmitPayload
 }
 
 func NewClient(cfg Config, id *identity.Identity, q *quota.Guard, tr *transport.Engine) *Client {
-	if cfg.AdvertisePort <= 0 {
+	if cfg.ListenPort <= 0 {
+		cfg.ListenPort = 0
+		cfg.AdvertisePort = 0
+	} else if cfg.AdvertisePort <= 0 {
 		cfg.AdvertisePort = cfg.ListenPort
 	}
 	if cfg.IPStack == "" {
@@ -106,17 +119,21 @@ func NewClient(cfg Config, id *identity.Identity, q *quota.Guard, tr *transport.
 	if cfg.Timezone == "" || cfg.Timezone == "Local" {
 		cfg.Timezone = DetectIANATimezone()
 	}
-	if cfg.PaceMode != "burst" {
+	switch strings.ToLower(strings.TrimSpace(cfg.PaceMode)) {
+	case "even":
 		cfg.PaceMode = "even"
+	default:
+		cfg.PaceMode = "burst"
 	}
 	c := &Client{
-		cfg:           cfg,
-		id:            id,
-		quota:         q,
-		transport:     tr,
-		listenPort:    cfg.ListenPort,
-		advertisePort: cfg.AdvertisePort,
-		reachability:  "nat",
+		cfg:             cfg,
+		id:              id,
+		quota:           q,
+		transport:       tr,
+		listenPort:      cfg.ListenPort,
+		advertisePort:   cfg.AdvertisePort,
+		reachability:    "nat",
+		localConfigHash: computeLocalConfigHash(cfg),
 		secPolicy: protocol.AgentRuntimeSecurity{
 			StrictPeerIP:         false,
 			MaxInboundHandshakes: 32,
@@ -131,7 +148,113 @@ func NewClient(cfg Config, id *identity.Identity, q *quota.Guard, tr *transport.
 		tr.SetDevMode(cfg.DevMode)
 	}
 	c.loadPendingReceipts()
+	c.loadSyncedConfigHash()
+	if id != nil && id.NewlyCreated && c.shouldSyncLocalLimits() {
+		c.preservePendingLimitsSync()
+	}
 	return c
+}
+
+type localConfigFingerprint struct {
+	PaceMode               string `json:"pace_mode"`
+	QuotaTimezone          string `json:"quota_timezone"`
+	MinTaskIntervalSec     int    `json:"min_task_interval_sec"`
+	LimitPerTaskBytes      uint64 `json:"limit_per_task_bytes"`
+	LimitDailyBytes        uint64 `json:"limit_daily_bytes"`
+	LimitMonthlyBytes      uint64 `json:"limit_monthly_bytes"`
+	MonthlyResetDay        int    `json:"monthly_reset_day"`
+	BandwidthThresholdMbps int    `json:"bandwidth_threshold_mbps"`
+}
+
+func computeLocalConfigHash(cfg Config) string {
+	fp := localConfigFingerprint{
+
+		PaceMode:               cfg.PaceMode,
+		MinTaskIntervalSec:     cfg.LocalLimits.MinTaskIntervalSec,
+		LimitPerTaskBytes:      cfg.LocalLimits.LimitPerTaskBytes,
+		LimitDailyBytes:        cfg.LocalLimits.LimitDailyBytes,
+		LimitMonthlyBytes:      cfg.LocalLimits.LimitMonthlyBytes,
+		MonthlyResetDay:        cfg.LocalLimits.MonthlyResetDay,
+		BandwidthThresholdMbps: cfg.LocalLimits.BandwidthThresholdMbps,
+	}
+	if cfg.ExplicitQuotaTimezone {
+		fp.QuotaTimezone = strings.TrimSpace(cfg.LocalLimits.QuotaTimezone)
+	}
+	raw, _ := json.Marshal(fp)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+func (c *Client) localConfigHashPath() string {
+	return filepath.Join(c.cfg.DataDir, localLimitsHashFilename)
+}
+
+func (c *Client) loadSyncedConfigHash() {
+	if c.cfg.DataDir == "" {
+		return
+	}
+	raw, err := os.ReadFile(c.localConfigHashPath())
+	if errors.Is(err, os.ErrNotExist) && !c.cfg.ExplicitLocalLimits &&
+		(c.id == nil || !c.id.NewlyCreated) {
+		_, identityErr := os.Stat(filepath.Join(c.cfg.DataDir, "fluxnet.key"))
+		_, pendingErr := os.Stat(filepath.Join(c.cfg.DataDir, localLimitsPendingFilename))
+		if identityErr == nil && errors.Is(pendingErr, os.ErrNotExist) {
+			c.markLocalLimitsSynced()
+		}
+	}
+	if err != nil {
+		return
+	}
+	c.stateMu.Lock()
+	persisted := strings.TrimSpace(string(raw))
+	c.syncedConfigHash = strings.TrimPrefix(persisted, localLimitsHashVersion)
+	c.stateMu.Unlock()
+	// Older hashes included ports and the detected time zone. Only explicitly
+	// configured limits should be sent after migrating that legacy fingerprint.
+	if !strings.HasPrefix(persisted, localLimitsHashVersion) && !c.cfg.ExplicitLocalLimits {
+		c.markLocalLimitsSynced()
+	}
+}
+
+func (c *Client) shouldSyncLocalLimits() bool {
+	c.stateMu.RLock()
+	synced := c.syncedConfigHash
+	c.stateMu.RUnlock()
+	return synced != c.localConfigHash
+}
+
+func (c *Client) markLocalLimitsSynced() {
+	c.stateMu.Lock()
+	c.syncedConfigHash = c.localConfigHash
+	c.stateMu.Unlock()
+	if c.cfg.DataDir == "" {
+		return
+	}
+	_ = os.MkdirAll(c.cfg.DataDir, 0o700)
+	tmp, err := os.CreateTemp(c.cfg.DataDir, ".local-limits-hash-*")
+	if err != nil {
+		return
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	_ = tmp.Chmod(0o600)
+	if _, err := tmp.WriteString(localLimitsHashVersion + c.localConfigHash + "\n"); err == nil {
+		err = tmp.Sync()
+	}
+	if errors.Join(err, tmp.Close()) == nil {
+		if os.Rename(tmpName, c.localConfigHashPath()) == nil {
+			_ = os.Remove(filepath.Join(c.cfg.DataDir, localLimitsPendingFilename))
+		}
+	}
+}
+
+func (c *Client) preservePendingLimitsSync() {
+	if c.cfg.DataDir == "" {
+		return
+	}
+	if err := os.WriteFile(filepath.Join(c.cfg.DataDir, localLimitsPendingFilename), nil, 0o600); err != nil {
+		log.Printf("[agent] preserve pending limits sync: %v", err)
+	}
 }
 
 func (c *Client) pendingReceiptsPath() string {
@@ -296,6 +419,10 @@ func (c *Client) Run(ctx context.Context) error {
 			attempt = 0
 		}
 		wait := calcReconnectBackoff(attempt, defaultReconnectBaseDelay, defaultReconnectMaxDelay, defaultReconnectMinFloor, mrand.Int64N)
+		var maintenanceErr *maintenanceRetryError
+		if errors.As(err, &maintenanceErr) {
+			wait = min(maintenanceErr.delay+time.Duration(mrand.Int64N(int64(time.Second))), 300*time.Second)
+		}
 		attempt++
 		if err != nil {
 			log.Printf("[agent %s] disconnected: %v (retrying in %s, attempt=%d)", shortID(c.id.NodeID), err, wait.Round(time.Millisecond), attempt)
@@ -306,6 +433,25 @@ func (c *Client) Run(ctx context.Context) error {
 			return ctx.Err()
 		}
 	}
+}
+
+type maintenanceRetryError struct {
+	delay time.Duration
+	cause error
+}
+
+func (e *maintenanceRetryError) Error() string { return e.cause.Error() }
+func (e *maintenanceRetryError) Unwrap() error { return e.cause }
+
+func maintenanceRetryDelay(header string, now time.Time) time.Duration {
+	header = strings.TrimSpace(header)
+	if sec, err := strconv.ParseInt(header, 10, 64); err == nil {
+		return time.Duration(min(max(sec, 5), 300)) * time.Second
+	}
+	if at, err := http.ParseTime(header); err == nil {
+		return min(max(at.Sub(now), 5*time.Second), 300*time.Second)
+	}
+	return 30 * time.Second
 }
 
 func (c *Client) runOnce(ctx context.Context) (fatal bool, err error) {
@@ -332,9 +478,12 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 	}
 
 	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	conn, _, err := websocket.Dial(dialCtx, c.cfg.ServerURL, nil)
+	conn, resp, err := websocket.Dial(dialCtx, c.cfg.ServerURL, nil)
 	cancel()
 	if err != nil {
+		if resp != nil && resp.StatusCode == http.StatusServiceUnavailable {
+			return false, false, &maintenanceRetryError{delay: maintenanceRetryDelay(resp.Header.Get("Retry-After"), time.Now()), cause: err}
+		}
 		return false, false, err
 	}
 	defer conn.CloseNow()
@@ -383,33 +532,40 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 	curAdv := c.advertisePort
 	c.stateMu.RUnlock()
 
+	syncLimits := c.shouldSyncLocalLimits()
+	if syncLimits {
+		c.preservePendingLimitsSync()
+	}
 	authRaw, _ := protocol.MarshalEnvelope("auth", protocol.AuthPayload{
-		FluxToken:          c.cfg.FluxToken,
-		KeyChallenge:       true,
-		PublicKey:          c.id.PubKeyHex,
-		ListenPort:         curListen,
-		AdvertisePort:      curAdv,
-		ListenHost:         c.cfg.ListenHost,
-		AdvertiseHost:      c.cfg.AdvertiseHost,
-		IPStack:            c.cfg.IPStack,
-		Version:            c.cfg.Version,
-		OS:                 runtime.GOOS,
-		Arch:               runtime.GOARCH,
-		InstallMode:        c.cfg.InstallMode,
-		RunAsRoot:          c.cfg.RunAsRoot,
-		Capabilities:       []string{protocol.CapDuplex, protocol.CapHashPathV1, protocol.CapSignedUpgradeV1},
-		EndpointSecret:     hex.EncodeToString(secBytes),
-		SecretVersion:      secVer,
-		TLSSPKISHA256:      spkiHex,
-		TLSBindingSig:      bindSigHex,
-		TLSNotAfter:        tlsNotAfter,
-		TLSCertMode:        tlsMode,
-		PaceMode:           c.cfg.PaceMode,
-		AllowRemoteUpgrade: &allowUp,
-		ClientTimeMs:       time.Now().UnixMilli(),
-		Timezone:           c.cfg.Timezone,
-		LocalLimits:        c.cfg.LocalLimits,
-		GeoHint:            c.cfg.GeoHint,
+		FluxToken:           c.cfg.FluxToken,
+		KeyChallenge:        true,
+		PublicKey:           c.id.PubKeyHex,
+		ListenPort:          curListen,
+		AdvertisePort:       curAdv,
+		ListenHost:          c.cfg.ListenHost,
+		AdvertiseHost:       c.cfg.AdvertiseHost,
+		IPStack:             c.cfg.IPStack,
+		Version:             c.cfg.Version,
+		OS:                  runtime.GOOS,
+		Arch:                runtime.GOARCH,
+		InstallMode:         c.cfg.InstallMode,
+		RunAsRoot:           c.cfg.RunAsRoot,
+		Capabilities:        []string{protocol.CapDuplex, protocol.CapHashPathV1, protocol.CapSignedUpgradeV1, protocol.CapConfigAckV1},
+		EndpointSecret:      hex.EncodeToString(secBytes),
+		SecretVersion:       secVer,
+		TLSSPKISHA256:       spkiHex,
+		TLSBindingSig:       bindSigHex,
+		TLSNotAfter:         tlsNotAfter,
+		TLSCertMode:         tlsMode,
+		PaceMode:            c.cfg.PaceMode,
+		AllowRemoteUpgrade:  &allowUp,
+		ClientTimeMs:        time.Now().UnixMilli(),
+		Timezone:            c.cfg.Timezone,
+		LocalLimits:         c.cfg.LocalLimits,
+		HasLocalLimits:      true,
+		SyncLocalLimits:     syncLimits,
+		ExplicitLocalLimits: c.cfg.ExplicitLocalLimits,
+		GeoHint:             c.cfg.GeoHint,
 	})
 	wctx, wcan := context.WithTimeout(sessCtx, 5*time.Second)
 	if err := conn.Write(wctx, websocket.MessageText, authRaw); err != nil {
@@ -495,20 +651,7 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 			case <-sessCtx.Done():
 				return
 			case <-ticker.C:
-				usedD, usedM, remD, remM, exhausted := c.quota.Snapshot()
-				st := "idle"
-				if exhausted {
-					st = "quota_sleep"
-				} else if c.sendBusy.Load() && c.recvBusy.Load() {
-					st = "busy"
-				}
-				hb, _ := protocol.MarshalEnvelope("heartbeat", protocol.HeartbeatPayload{
-					Status:           st,
-					RemDailyBytes:    remD,
-					RemMonthlyBytes:  remM,
-					UsedDailyBytes:   usedD,
-					UsedMonthlyBytes: usedM,
-				})
+				hb := c.heartbeatMessage()
 				select {
 				case sendCh <- hb:
 				default:
@@ -606,6 +749,9 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 					}
 				}
 				c.quota.ApplyRemote(ack.EffectiveLimits)
+				if syncLimits && ack.LimitsSynced {
+					c.markLocalLimitsSynced()
+				}
 				if len(ack.CoordinatorProbeIPs) > 0 {
 					c.transport.SetCoordinatorIPs(ack.CoordinatorProbeIPs...)
 				}
@@ -683,8 +829,22 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 					c.secPolicy = *cfgPush.SecurityPolicy
 					c.stateMu.Unlock()
 				}
+				var portError string
 				if cfgPush.ListenPort != nil {
-					go c.handleHotPortSwitch(sessCtx, sendCh, *cfgPush.ListenPort, cfgPush.AdvertisePort)
+					// Apply port changes in WebSocket order and report the actual socket before acknowledging the configuration.
+					portError = c.handleHotPortSwitch(sessCtx, sendCh, cfgPush.ConfigID, *cfgPush.ListenPort, cfgPush.AdvertisePort)
+				}
+				if cfgPush.ConfigID != 0 {
+					select {
+					case sendCh <- c.heartbeatMessage():
+					case <-sessCtx.Done():
+					}
+
+					msg, _ := protocol.MarshalEnvelope("config_ack", protocol.ConfigAckPayload{ConfigID: cfgPush.ConfigID, Error: portError})
+					select {
+					case sendCh <- msg:
+					case <-sessCtx.Done():
+					}
 				}
 				if cfgPush.Action == "rotate_secret" {
 					go c.performSecretRotation(sessCtx, sendCh)
@@ -854,20 +1014,33 @@ func (c *Client) performSecretRotation(ctx context.Context, sendCh chan<- []byte
 	}
 }
 
-func (c *Client) handleHotPortSwitch(ctx context.Context, sendCh chan<- []byte, targetPort int, targetAdvPort *int) {
+func (c *Client) heartbeatMessage() []byte {
+	usedD, usedM, remD, remM, exhausted := c.quota.Snapshot()
+	st := "idle"
+	if exhausted {
+		st = "quota_sleep"
+	} else if c.sendBusy.Load() && c.recvBusy.Load() {
+		st = "busy"
+	}
+	hb, _ := protocol.MarshalEnvelope("heartbeat", protocol.HeartbeatPayload{
+		Status:           st,
+		RemDailyBytes:    remD,
+		RemMonthlyBytes:  remM,
+		UsedDailyBytes:   usedD,
+		UsedMonthlyBytes: usedM,
+	})
+	return hb
+}
+
+func (c *Client) handleHotPortSwitch(ctx context.Context, sendCh chan<- []byte, configID uint64, targetPort int, targetAdvPort *int) string {
 	c.stateMu.RLock()
 	curListen := c.listenPort
-	curAdv := c.advertisePort
 	c.stateMu.RUnlock()
 
 	desiredAdv := targetPort
 	if targetAdvPort != nil && *targetAdvPort >= 0 {
 		desiredAdv = *targetAdvPort
 	}
-	if targetPort == curListen && desiredAdv == curAdv {
-		return
-	}
-
 	actualPort := curListen
 	var bindErrStr string
 	if targetPort != curListen {
@@ -892,6 +1065,7 @@ func (c *Client) handleHotPortSwitch(ctx context.Context, sendCh chan<- []byte, 
 		c.writeStatus(true)
 	}
 	msg, _ := protocol.MarshalEnvelope("port_changed", protocol.PortChangedPayload{
+		ConfigID:      configID,
 		ListenPort:    actualPort,
 		AdvertisePort: desiredAdv,
 		Error:         bindErrStr,
@@ -900,6 +1074,7 @@ func (c *Client) handleHotPortSwitch(ctx context.Context, sendCh chan<- []byte, 
 	case sendCh <- msg:
 	case <-ctx.Done():
 	}
+	return bindErrStr
 }
 
 func (c *Client) handleTask(ctx context.Context, assign protocol.TaskAssignPayload, slot *atomic.Bool, sendCh chan<- []byte) {

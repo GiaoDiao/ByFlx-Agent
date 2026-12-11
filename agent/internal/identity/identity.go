@@ -89,11 +89,12 @@ type endpointSecretMeta struct {
 // Identity manages the node's long-lived Ed25519 identity key, separate ECDSA P-256 (or custom)
 // transport TLS certificate, rotatable 32-byte endpoint_secret, and Coordinator pubkey pin (§4.2, §4.7).
 type Identity struct {
-	DataDir    string
-	PublicKey  ed25519.PublicKey
-	PrivateKey ed25519.PrivateKey
-	NodeID     string
-	PubKeyHex  string
+	NewlyCreated bool
+	DataDir      string
+	PublicKey    ed25519.PublicKey
+	PrivateKey   ed25519.PrivateKey
+	NodeID       string
+	PubKeyHex    string
 
 	// LegacyTLSCert is retained only for transitional fallback when dialing pre-v1.8 legacy listeners.
 	TLSCert tls.Certificate
@@ -144,7 +145,8 @@ func LoadOrCreateWithOptions(dataDir, customCertFile, customKeyFile string) (*Id
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("read fluxnet.key: %w", err)
 	}
-	if len(priv) == 0 {
+	newlyCreated := len(priv) == 0
+	if newlyCreated {
 		_, p, _, err := protocol.GenerateKeyPair()
 		if err != nil {
 			return nil, err
@@ -162,6 +164,7 @@ func LoadOrCreateWithOptions(dataDir, customCertFile, customKeyFile string) (*Id
 	}
 
 	id := &Identity{
+		NewlyCreated:   newlyCreated,
 		DataDir:        dataDir,
 		PublicKey:      pub,
 		PrivateKey:     priv,

@@ -3,8 +3,10 @@ package protocol
 import (
 	"bytes"
 	"crypto/rand"
+	"encoding/json"
 	"math/big"
 	mrand "math/rand/v2"
+	"strings"
 	"testing"
 	"time"
 )
@@ -242,5 +244,57 @@ func TestVarUIntBEAndVgctScaleHashing(t *testing.T) {
 	bh, err := ComputeBlockHash(42, [32]byte{3}, rh, [32]byte{}, uint64(time.Now().UnixMilli()), 1, 1024*1024, maxCap)
 	if err != nil || bh == [32]byte{} {
 		t.Fatalf("ComputeBlockHash at Vgct scale failed: %v", err)
+	}
+}
+
+func TestAuthPayloadSyncAndExplicitLimitFieldsCompat(t *testing.T) {
+	// 1. New fields round-trip cleanly and LocalLimits.ExplicitOverride stays hidden from JSON.
+	orig := AuthPayload{
+		FluxToken:           "byflx0123456789abcdef0123456789a",
+		PublicKey:           strings.Repeat("a", 64),
+		PaceMode:            "even",
+		HasLocalLimits:      true,
+		SyncLocalLimits:     true,
+		ExplicitLocalLimits: true,
+		LocalLimits: LocalLimits{
+			QuotaTimezone:          "Asia/Shanghai",
+			MinTaskIntervalSec:     5,
+			LimitPerTaskBytes:      100 * 1024 * 1024,
+			LimitDailyBytes:        0,
+			LimitMonthlyBytes:      0,
+			MonthlyResetDay:        15,
+			BandwidthThresholdMbps: 100,
+			ExplicitOverride:       true,
+		},
+	}
+	raw, err := json.Marshal(orig)
+	if err != nil {
+		t.Fatalf("marshal AuthPayload: %v", err)
+	}
+	if strings.Contains(string(raw), "ExplicitOverride") || strings.Contains(string(raw), "explicit_override") {
+		t.Fatalf("LocalLimits.ExplicitOverride must not be serialized to JSON: %s", string(raw))
+	}
+	var dec AuthPayload
+	if err := json.Unmarshal(raw, &dec); err != nil {
+		t.Fatalf("unmarshal AuthPayload: %v", err)
+	}
+	if !dec.HasLocalLimits || !dec.SyncLocalLimits || !dec.ExplicitLocalLimits {
+		t.Fatalf("expected sync/explicit/has flags preserved, got %+v", dec)
+	}
+	if dec.LocalLimits.ExplicitOverride {
+		t.Fatal("expected ExplicitOverride=false after JSON round-trip")
+	}
+
+	// 2. Legacy AuthPayload JSON without new fields remains backward-compatible.
+	legacyJSON := `{"flux_token":"tok","public_key":"pub","pace_mode":"burst","local_limits":{"min_task_interval_sec":10}}`
+	var legacy AuthPayload
+	if err := json.Unmarshal([]byte(legacyJSON), &legacy); err != nil {
+		t.Fatalf("unmarshal legacy AuthPayload: %v", err)
+	}
+	if legacy.HasLocalLimits || legacy.SyncLocalLimits || legacy.ExplicitLocalLimits {
+		t.Fatalf("legacy payload should default new bool fields to false, got %+v", legacy)
+	}
+	if legacy.LocalLimits.MinTaskIntervalSec != 10 {
+		t.Fatalf("expected min_task_interval_sec=10, got %d", legacy.LocalLimits.MinTaskIntervalSec)
 	}
 }

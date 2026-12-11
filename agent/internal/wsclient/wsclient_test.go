@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -412,4 +414,219 @@ func TestKeepaliveHealthyIdleSurvivesAndReadTimeoutFiresWhenSilent(t *testing.T)
 			t.Fatalf("expected non-fatal ws peer read timeout, got fatal=%v err=%v", fatal, runErr)
 		}
 	})
+}
+
+func TestLocalConfigFingerprintSyncLifecycleAndPaceDefault(t *testing.T) {
+	key, err := protocol.GenerateAccessKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	id, err := identity.LoadOrCreate(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var confirmLimits atomic.Bool
+	var receivedAuths []protocol.AuthPayload
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+
+		_, data, err := conn.Read(r.Context())
+		if err != nil {
+			return
+		}
+		var env protocol.Envelope
+		if err := json.Unmarshal(data, &env); err != nil {
+			return
+		}
+		var auth protocol.AuthPayload
+		if err := json.Unmarshal(env.Payload, &auth); err != nil {
+			return
+		}
+		receivedAuths = append(receivedAuths, auth)
+
+		ch := "FLUXNET_AGENT_AUTH_V1:" + protocol.RandomHex(32)
+		rawCh, _ := protocol.MarshalEnvelope("auth_challenge", ch)
+		if err := conn.Write(r.Context(), websocket.MessageText, rawCh); err != nil {
+			return
+		}
+		if _, _, err := conn.Read(r.Context()); err != nil {
+			return
+		}
+		rawAck, _ := protocol.MarshalEnvelope("auth_ack", protocol.AuthAckPayload{
+			NodeID:          id.NodeID,
+			AccountAlias:    "sync-test",
+			Reachability:    "public",
+			EffectiveLimits: auth.LocalLimits,
+			LimitsSynced:    auth.SyncLocalLimits && confirmLimits.Load(),
+		})
+		if err := conn.Write(r.Context(), websocket.MessageText, rawAck); err != nil {
+			return
+		}
+		time.Sleep(40 * time.Millisecond)
+		_ = conn.Close(websocket.StatusNormalClosure, "done")
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	// 1. Default PaceMode must normalize to "burst", and first startup must send HasLocalLimits=true & SyncLocalLimits=true.
+	lim1 := protocol.LocalLimits{
+		QuotaTimezone:          "Asia/Shanghai",
+		MinTaskIntervalSec:     10,
+		LimitPerTaskBytes:      50 * 1024 * 1024,
+		LimitDailyBytes:        10 * 1024 * 1024 * 1024,
+		LimitMonthlyBytes:      100 * 1024 * 1024 * 1024,
+		MonthlyResetDay:        1,
+		BandwidthThresholdMbps: 50,
+	}
+	q1 := quota.NewGuard(dir, lim1)
+	tr1 := transport.NewEngine(id, q1, "")
+	cli1 := NewClient(Config{
+		ServerURL:           wsURL,
+		FluxToken:           key,
+		DataDir:             dir,
+		ListenPort:          49152,
+		AdvertisePort:       49152,
+		DevMode:             true,
+		LocalLimits:         lim1,
+		ExplicitLocalLimits: true,
+	}, id, q1, tr1)
+	if cli1.cfg.PaceMode != "burst" {
+		t.Fatalf("expected default PaceMode=burst, got %q", cli1.cfg.PaceMode)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_, _ = cli1.runOnce(ctx)
+
+	if len(receivedAuths) != 1 {
+		t.Fatalf("expected 1 auth message, got %d", len(receivedAuths))
+	}
+	if !receivedAuths[0].HasLocalLimits || !receivedAuths[0].SyncLocalLimits || !receivedAuths[0].ExplicitLocalLimits {
+		t.Fatalf("expected first connect Has=true Sync=true Explicit=true, got %+v", receivedAuths[0])
+	}
+	if receivedAuths[0].PaceMode != "burst" {
+		t.Fatalf("expected PaceMode=burst, got %q", receivedAuths[0].PaceMode)
+	}
+	if _, err := os.Stat(filepath.Join(dir, localLimitsHashFilename)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unconfirmed auth_ack wrote fingerprint: %v", err)
+	}
+	if !cli1.shouldSyncLocalLimits() {
+		t.Fatal("unconfirmed limits must remain pending")
+	}
+	confirmLimits.Store(true)
+	_, _ = cli1.runOnce(ctx)
+	if _, err := os.Stat(filepath.Join(dir, localLimitsHashFilename)); err != nil {
+		t.Fatalf("expected %s persisted after auth_ack: %v", localLimitsHashFilename, err)
+	}
+
+	// 2. Normal reconnect (new client with SAME config) must send SyncLocalLimits=false so Web console edits are preserved.
+	cli2 := NewClient(Config{
+		ServerURL:           wsURL,
+		FluxToken:           key,
+		DataDir:             dir,
+		ListenPort:          49152,
+		AdvertisePort:       49152,
+		DevMode:             true,
+		LocalLimits:         lim1,
+		ExplicitLocalLimits: true,
+	}, id, q1, tr1)
+	_, _ = cli2.runOnce(ctx)
+	if len(receivedAuths) != 3 {
+		t.Fatalf("expected 3 auth messages, got %d", len(receivedAuths))
+	}
+	if receivedAuths[2].SyncLocalLimits {
+		t.Fatalf("expected SyncLocalLimits=false on unchanged reconnect, got true")
+	}
+
+	// 3. Reinstall / config change (e.g. PaceMode=even + unlimited daily) must flip SyncLocalLimits=true again.
+	lim3 := lim1
+	lim3.LimitDailyBytes = 0
+	q3 := quota.NewGuard(dir, lim3)
+	tr3 := transport.NewEngine(id, q3, "")
+	cli3 := NewClient(Config{
+		ServerURL:           wsURL,
+		FluxToken:           key,
+		DataDir:             dir,
+		ListenPort:          49152,
+		AdvertisePort:       49152,
+		PaceMode:            "even",
+		DevMode:             true,
+		LocalLimits:         lim3,
+		ExplicitLocalLimits: true,
+	}, id, q3, tr3)
+	_, _ = cli3.runOnce(ctx)
+	if len(receivedAuths) != 4 {
+		t.Fatalf("expected 4 auth messages, got %d", len(receivedAuths))
+	}
+	if !receivedAuths[3].SyncLocalLimits || receivedAuths[3].PaceMode != "even" || receivedAuths[3].LocalLimits.LimitDailyBytes != 0 {
+		t.Fatalf("expected SyncLocalLimits=true PaceMode=even Daily=0 after config change, got %+v", receivedAuths[3])
+	}
+}
+
+func TestLegacyAgentKeepsRemoteLimitsAndIgnoresPortAndSystemTimezone(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := identity.LoadOrCreate(dir); err != nil {
+		t.Fatal(err)
+	}
+	id, err := identity.LoadOrCreate(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{DataDir: dir, ListenPort: 49152, LocalLimits: protocol.LocalLimits{QuotaTimezone: "UTC"}}
+	first := NewClient(cfg, id, nil, nil)
+	if first.shouldSyncLocalLimits() {
+		t.Fatal("existing identity with default limits requested sync on migration")
+	}
+	if _, err := os.Stat(first.localConfigHashPath()); err != nil {
+		t.Fatal(err)
+	}
+	cfg.ListenPort, cfg.AdvertisePort = 50000, 50001
+	cfg.LocalLimits.QuotaTimezone = "Asia/Shanghai"
+	if NewClient(cfg, id, nil, nil).shouldSyncLocalLimits() {
+		t.Fatal("port and implicit system timezone changes must not trigger sync")
+	}
+	cfg.ExplicitQuotaTimezone = true
+	if !NewClient(cfg, id, nil, nil).shouldSyncLocalLimits() {
+		t.Fatal("explicit quota timezone changes must trigger sync")
+	}
+}
+
+func TestMaintenance503ExposesClampedRetryAfter(t *testing.T) {
+	key, err := protocol.GenerateAccessKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	id, err := identity.LoadOrCreate(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := quota.NewGuard(dir, protocol.LocalLimits{})
+	tr := transport.NewEngine(id, q, "")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "200")
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	c := NewClient(Config{DataDir: dir, FluxToken: key, ServerURL: "ws" + strings.TrimPrefix(srv.URL, "http")}, id, q, tr)
+	fatal, err := c.runOnce(context.Background())
+	var retry *maintenanceRetryError
+	if fatal || !errors.As(err, &retry) || retry.delay != 200*time.Second {
+		t.Fatalf("fatal=%t retry=%+v err=%v", fatal, retry, err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	for raw, want := range map[string]time.Duration{
+		"1": 5 * time.Second, "400": 300 * time.Second, "invalid": 30 * time.Second,
+		now.Add(time.Minute).Format(http.TimeFormat): time.Minute,
+	} {
+		if got := maintenanceRetryDelay(raw, now); got != want {
+			t.Errorf("Retry-After %q parsed as %v, want %v", raw, got, want)
+		}
+	}
 }

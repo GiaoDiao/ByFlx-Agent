@@ -1,0 +1,21 @@
+services:
+  byflx-agent:
+    image: ${BYFLX_AGENT_IMAGE:-ghcr.io/giaodiao/byflx-agent:main}
+    restart: unless-stopped
+    env_file: ./agent.env
+    environment:
+      LISTEN_PORT: "49152"
+      ADVERTISE_PORT: "${BYFLX_AGENT_PORT:-49152}"
+      ALLOW_REMOTE_UPGRADE: "false"
+    ports:
+      - "${BYFLX_AGENT_PORT:-49152}:49152/tcp"
+    volumes:
+      - agent-data:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 192m
+    pids_limit: 128
+
+volumes:
+  agent-data:
