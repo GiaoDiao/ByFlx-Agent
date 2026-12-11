@@ -24,7 +24,7 @@ import (
 
 // Injected via -ldflags in .github/workflows/release-agent.yml
 var (
-	Version           = "1.8.0-dev"
+	Version           = "1.8.1-dev"
 	GitCommit         = "local"
 	BuildTime         = ""
 	DefaultGitHubRepo = "GiaoDiao/ByFlx-Agent"

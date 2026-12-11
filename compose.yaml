@@ -1,6 +1,6 @@
 services:
   byflx-agent:
-    image: ${BYFLX_AGENT_IMAGE:-ghcr.io/giaodiao/byflx-agent:main}
+    image: ${BYFLX_AGENT_IMAGE:-ghcr.io/giaodiao/byflx-agent:v1.8.1}
     restart: unless-stopped
     env_file: ./agent.env
     environment:

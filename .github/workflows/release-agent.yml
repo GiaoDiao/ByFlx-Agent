@@ -385,6 +385,9 @@ jobs:
           .\install-agent.ps1 -Server "wss://edge.byflx.com/ws/agent" -Key "<YOUR_32_CHAR_BYFLX_KEY>" -Port 49152 -OpenFirewall
           \`\`\`
 
+          ### Docker
+          在支持 Linux 容器的 Docker 主机上可直接用 \`docker run\` 安装。容器数据目录为 \`/data\`，Linux 可挂载 \`/opt/byflx/docker/data\` 保存节点身份。[安装命令与管理说明](https://github.com/${GITHUB_REPO}/blob/${VERSION}/README.md#docker)
+
           ### 远程自升级 / Remote Self-Upgrade
           本版本附带 \`manifest.json\`、\`manifest.json.sig\` 与 \`SHA256SUMS\`，支持通过 ByFlx 用户控制台、独立管理后台或本地命令 \`byflx-agent -upgrade\` 自动执行离线 Ed25519 验签、SHA-256 校验与原子热切换升级。
 

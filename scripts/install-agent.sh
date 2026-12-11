@@ -923,9 +923,7 @@ install_docker_agent() (
   validate_port "$LISTEN_PORT"
   validate_port "$ADVERTISE_PORT"
   if [ -z "$DOCKER_IMAGE" ]; then
-    local tag="$VERSION"
-    [ "$tag" != "latest" ] || tag=main
-    DOCKER_IMAGE="ghcr.io/$(printf '%s' "$REPO" | tr '[:upper:]' '[:lower:]'):$tag"
+    DOCKER_IMAGE="ghcr.io/$(printf '%s' "$REPO" | tr '[:upper:]' '[:lower:]'):$VERSION"
   fi
   [[ "$DOCKER_IMAGE" =~ ^[A-Za-z0-9][A-Za-z0-9./_:@-]{0,254}$ ]] || err "Invalid Docker image reference."
   [ ! -L "$DOCKER_DIR" ] || err "Refusing a symlinked Docker directory."

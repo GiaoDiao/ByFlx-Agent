@@ -20,7 +20,7 @@ curl -fsSL --proto '=https' --proto-redir '=https' \
   bash ./install-agent.sh --key '<YOUR_32_CHAR_BYFLX_KEY>' --port 49152
 ```
 
-支持 systemd 的 Linux 会自动启动低权限服务。Alpine/OpenRC、其他无 systemd 的 Linux 以及 macOS 可用 `/opt/byflx/agent run` 前台启动，Ctrl+C 停止。要后台常驻，可以在支持 Linux 容器的 Docker 主机上运行 Compose。
+支持 systemd 的 Linux 会自动启动低权限服务。Alpine/OpenRC、其他无 systemd 的 Linux 以及 macOS 可用 `/opt/byflx/agent run` 前台启动，Ctrl+C 停止。也可以通过 Docker 在后台运行。
 
 全新安装目录为 `/opt/byflx`。systemd 可以用 `./agent start`、`./agent stop`、`./agent restart`、`./agent status` 和 `./agent logs --follow` 管理。`./agent uninstall` 保留节点身份，`./agent purge` 同时清除配置和节点数据。
 
@@ -33,20 +33,34 @@ Invoke-WebRequest -UseBasicParsing https://github.com/GiaoDiao/ByFlx-Agent/relea
 .\install-agent.ps1 -Server 'wss://edge.byflx.com/ws/agent' -Key '<YOUR_32_CHAR_BYFLX_KEY>' -Port 49152 -OpenFirewall
 ```
 
-### Docker / Docker Compose
+### Docker
 
-镜像发布在 [GitHub Container Registry](https://github.com/GiaoDiao/ByFlx-Agent/pkgs/container/byflx-agent)。Linux 主机和启用 Linux 容器的 Windows/macOS Docker Desktop 都可以通过 Compose 部署。宿主机需要 Docker Engine 或 Docker Desktop，以及 Compose v2。
-
-已有 `install-agent.sh` 时，在 Linux 或 macOS 上使用 `--docker`，安装目录为 `/opt/byflx/docker`，管理入口仍是 `/opt/byflx/agent`。
+可按版本号拉取指定版本，或用 `latest` 拉取最新正式版。
 
 ```bash
-bash ./install-agent.sh --docker --key '<YOUR_32_CHAR_BYFLX_KEY>' --port 49152
-/opt/byflx/agent status
+docker pull ghcr.io/giaodiao/byflx-agent:v1.8.1
+docker pull ghcr.io/giaodiao/byflx-agent:latest
 ```
 
-也可以使用仓库的 `compose.yaml`。在同目录创建 `agent.env`，填入 `BYFLX_KEY=<YOUR_32_CHAR_BYFLX_KEY>`，Linux/macOS 建议设为 `0600`。随后运行 `docker compose up -d`。容器以 UID 10001 运行，节点身份保存在命名卷。`docker compose pull && docker compose up -d` 更新镜像，`docker compose down` 停止并保留身份。
+在运行 Linux 容器的 Docker 主机执行以下命令。把 `<YOUR_32_CHAR_BYFLX_KEY>` 替换成你的账号密钥。Docker 会自动拉取镜像并启动容器。Windows PowerShell 可将命令合并为一行，去掉每行末尾的反斜杠。
 
-`--port 0` 以纯出站方式安装。桥接模式开放端口后，还要放行宿主机防火墙和云安全组。网页若修改容器监听端口，需要同步修改 Docker 的端口映射并重建容器。配置 `BYFLX_AGENT_IMAGE` 可固定镜像版本。
+```bash
+docker run -d --name byflx-agent --restart unless-stopped \
+  --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+  --memory 192m --pids-limit 128 \
+  --env 'BYFLX_KEY=<YOUR_32_CHAR_BYFLX_KEY>' \
+  --publish 49152:49152/tcp --volume byflx-agent-data:/data \
+  ghcr.io/giaodiao/byflx-agent:v1.8.1
+```
+
+- 容器内的程序路径为 `/byflx-agent`，数据目录为 `/data`。默认数据卷是 `byflx-agent-data`，用 `docker volume inspect --format '{{.Mountpoint}}' byflx-agent-data` 查看实际存储位置。Docker Desktop 将数据卷存放在 Linux 虚拟机内。
+- Linux 若要把数据放在指定的宿主机目录，可先以 root 运行 `install -d -m 0700 -o 10001 -g 10001 /opt/byflx/docker/data`，再将安装命令中的 `--volume byflx-agent-data:/data` 改为 `--volume /opt/byflx/docker/data:/data`。已有节点升级时应继续挂载原来的数据卷或目录，以保留节点身份。
+- 查看运行状态用 `docker ps -a --filter name=byflx-agent`，查看日志用 `docker logs -f byflx-agent`。使用 `docker start byflx-agent`、`docker stop byflx-agent` 和 `docker restart byflx-agent` 管理容器。
+- 升级镜像时，用 `docker stop byflx-agent` 和 `docker rm byflx-agent` 移除旧容器，再用目标版本的镜像重跑安装命令，并沿用原来的端口和数据挂载。
+
+直连节点需在宿主机防火墙和云安全组放行映射的 TCP 端口。只需出站连接时，删除 `--publish 49152:49152/tcp`，并添加 `--env LISTEN_PORT=0 --env ADVERTISE_PORT=0`。网页若修改容器监听端口，需要在重建容器时同步调整端口映射。
+
+已用 Compose 部署的节点可继续从原安装目录管理。使用 `install-agent.sh --docker` 安装的节点默认在 `/opt/byflx/docker`，管理入口为 `/opt/byflx/agent`。
 
 ## 支持平台
 
@@ -55,7 +69,7 @@ bash ./install-agent.sh --docker --key '<YOUR_32_CHAR_BYFLX_KEY>' --port 49152
 | Linux 原生 | x86_64、ARM64、ARMv7、x86 32 位、RISC-V 64 位 | Bash |
 | macOS 原生 | Intel、Apple Silicon | Bash |
 | Windows 原生 | x64、ARM64 | PowerShell |
-| Docker Linux 镜像 | amd64、arm64、arm/v7 | Docker Compose |
+| Docker Linux 镜像 | amd64、arm64、arm/v7 | `docker run` |
 
 原生发布保留 `manifest.json`、`SHA256SUMS` 和正式版 Ed25519 签名。未提供 BSD、Android、iOS、Windows 32 位或 ARMv6 原生工件。
 
@@ -97,4 +111,4 @@ go run ./cmd/sign-release -keygen -key-out release-signing.key -pub-out release-
 
 ### 3. 提交与发布
 
-推送 `main` 后，GitHub Actions 自动测试、构建并推送 `ghcr.io/giaodiao/byflx-agent:main` 和对应的 `sha-*` 镜像。推送正式版本标签会额外发布版本镜像和 `latest`，并触发签名后的原生 GitHub Release。预发行标签保留自己的镜像标签。若 GHCR 将首次创建的包设为私有，在 Package settings 将可见性设置为 Public 后即可匿名拉取。
+推送 `main` 或提交拉取请求时，GitHub Actions 会测试 Agent 并检查容器能否启动。推送 Git 版本标签后，工作流会将同名标签发布到 GHCR，例如 `ghcr.io/giaodiao/byflx-agent:v1.8.1`，并触发原生 GitHub Release。正式版本也更新 `latest`，预发行版本使用自己的版本标签，例如 `v1.8.1-rc.1`。若 GHCR 将首次创建的包设为私有，在 Package settings 将可见性设置为 Public 后即可匿名拉取。
