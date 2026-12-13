@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log"
 	"math"
-	"math/bits"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -62,6 +61,9 @@ type Guard struct {
 	sendLimiter *rate.Limiter
 	recvLimiter *rate.Limiter
 	location    *time.Location
+	// Recent terminal tasks can still occupy a Coordinator slot until it processes their result.
+	accounted     [32]string
+	accountedNext int
 }
 
 func clampOverheadFactor(f float64) float64 {
@@ -85,22 +87,7 @@ func satAddU64(a, b uint64) uint64 {
 }
 
 func applyOverhead(raw uint64, factor float64) uint64 {
-	if raw == 0 || factor <= 1.0 {
-		return raw
-	}
-	bps := uint64(math.Round(factor * 10000.0))
-	if bps <= 10000 {
-		return raw
-	}
-	hi, lo := bits.Mul64(raw, bps)
-	if hi >= 10000 {
-		return math.MaxUint64
-	}
-	q, r := bits.Div64(hi, lo, 10000)
-	if r > 0 && q < math.MaxUint64 {
-		q++
-	}
-	return q
+	return protocol.BillableBytes(raw, uint64(math.Round(factor*protocol.QuotaBaseBPS)))
 }
 
 func NewGuard(dataDir string, local protocol.LocalLimits) *Guard {
@@ -444,6 +431,7 @@ func (g *Guard) SettleTask(taskID string, actualBytes uint64) error {
 	}
 	g.refreshBucketsLocked(time.Now().UTC())
 	delete(g.state.Reserved, taskID)
+	g.markAccountedLocked(taskID)
 	billable := applyOverhead(actualBytes, g.overheadFactor)
 	g.state.UsedDaily = satAddU64(g.state.UsedDaily, billable)
 	g.state.UsedMonthly = satAddU64(g.state.UsedMonthly, billable)
@@ -461,7 +449,13 @@ func (g *Guard) ReleaseTask(taskID string) error {
 		return nil
 	}
 	delete(g.state.Reserved, taskID)
+	g.markAccountedLocked(taskID)
 	return g.saveLocked()
+}
+
+func (g *Guard) markAccountedLocked(taskID string) {
+	g.accounted[g.accountedNext] = taskID
+	g.accountedNext = (g.accountedNext + 1) % len(g.accounted)
 }
 
 // RecordBytes commits overhead-adjusted transferred bytes to the persisted quota file directly.
@@ -508,10 +502,22 @@ func (g *Guard) WaitRecvBandwidth(ctx context.Context, n int) error {
 }
 
 func (g *Guard) Snapshot() (usedDaily, usedMonthly, remDaily, remMonthly uint64, exhausted bool) {
+	usedDaily, usedMonthly, remDaily, remMonthly, exhausted, _ = g.snapshot(false)
+	return
+}
+
+func (g *Guard) HeartbeatQuota() (usedDaily, usedMonthly, remDaily, remMonthly uint64, exhausted bool, details *protocol.QuotaSnapshot) {
+	return g.snapshot(true)
+}
+
+func (g *Guard) snapshot(heartbeat bool) (usedDaily, usedMonthly, remDaily, remMonthly uint64, exhausted bool, details *protocol.QuotaSnapshot) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if heartbeat {
+		details = &protocol.QuotaSnapshot{OverheadBPS: uint64(math.Round(g.overheadFactor * protocol.QuotaBaseBPS))}
+	}
 	if g.corrupt {
-		return g.state.UsedDaily, g.state.UsedMonthly, 0, 0, true
+		return g.state.UsedDaily, g.state.UsedMonthly, 0, 0, true, details
 	}
 	g.refreshBucketsLocked(time.Now().UTC())
 	reserved := g.reservedTotalLocked()
@@ -534,6 +540,18 @@ func (g *Guard) Snapshot() (usedDaily, usedMonthly, remDaily, remMonthly uint64,
 	} else {
 		remMonthly = 0
 		exhausted = true
+	}
+	if heartbeat {
+		usedDaily, usedMonthly = g.state.UsedDaily, g.state.UsedMonthly
+		details.ReservedBytes = reserved
+		for id := range g.state.Reserved {
+			details.AccountedTaskIDs = append(details.AccountedTaskIDs, id)
+		}
+		for _, id := range g.accounted {
+			if id != "" {
+				details.AccountedTaskIDs = append(details.AccountedTaskIDs, id)
+			}
+		}
 	}
 	return
 }

@@ -52,18 +52,27 @@ func LoadAccessKey(dataDir, suppliedKey string) (string, error) {
 		return suppliedKey, nil
 	}
 	keyPath := filepath.Join(dataDir, accessKeyFilename)
-	raw, err := os.ReadFile(keyPath)
-	if errors.Is(err, os.ErrNotExist) {
-		return "", ErrAccessKeyRequired
-	}
+	key, err := ReadSavedAccessKey(dataDir)
 	if err != nil {
-		return "", fmt.Errorf("read %s: %w", accessKeyFilename, err)
+		return "", err
 	}
 	// Tighten permissions if an existing access.key has broader bits on Unix.
 	if runtime.GOOS != "windows" {
 		if fi, statErr := os.Stat(keyPath); statErr == nil && fi.Mode().Perm()&0o077 != 0 {
 			_ = os.Chmod(keyPath, 0o600)
 		}
+	}
+	return key, nil
+}
+
+// ReadSavedAccessKey reads the local enrollment key without changing Agent state.
+func ReadSavedAccessKey(dataDir string) (string, error) {
+	raw, err := os.ReadFile(filepath.Join(dataDir, accessKeyFilename))
+	if errors.Is(err, os.ErrNotExist) {
+		return "", ErrAccessKeyRequired
+	}
+	if err != nil {
+		return "", fmt.Errorf("read %s: %w", accessKeyFilename, err)
 	}
 	key := strings.TrimSpace(string(raw))
 	if key == "" {

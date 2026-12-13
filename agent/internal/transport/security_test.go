@@ -281,18 +281,30 @@ func TestEndToEndHashPathTransferAndReplayRejection(t *testing.T) {
 	defer cancel()
 
 	resBCh := make(chan TaskResult, 1)
+	ready := make(chan struct{})
+	var sent, received uint64
 	go func() {
-		resBCh <- engB.ExecuteTask(ctx, assignB)
+		resBCh <- engB.ExecuteTaskWithProgress(ctx, assignB, func() { close(ready) }, func(n uint64) { received += n })
 	}()
-	time.Sleep(40 * time.Millisecond)
+	select {
+	case <-ready:
+	case res := <-resBCh:
+		t.Fatalf("listener failed before readiness: %v", res.Err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
 
-	resA := engA.ExecuteTask(ctx, assignA)
+	assignA.ListenerReady = true
+	resA := engA.ExecuteTaskWithProgress(ctx, assignA, nil, func(n uint64) { sent += n })
 	resB := <-resBCh
 	if resA.Err != nil {
 		t.Fatalf("sender failed (%s): %v", resA.Stage, resA.Err)
 	}
 	if resB.Err != nil {
 		t.Fatalf("receiver failed (%s): %v", resB.Stage, resB.Err)
+	}
+	if sent != tok.TotalBytes || received != tok.TotalBytes {
+		t.Fatalf("payload progress = %d / %d, want %d per side", sent, received, tok.TotalBytes)
 	}
 	if resA.FullHash == "" || resA.FullHash != resB.FullHash {
 		t.Fatalf("full hash mismatch: A=%q B=%q", resA.FullHash, resB.FullHash)
@@ -500,42 +512,5 @@ func TestHotPortSwitchRebindListener(t *testing.T) {
 	// Switch to NAT mode (port=0)
 	if p, err := engB.RebindListener(0); err != nil || p != 0 {
 		t.Fatalf("RebindListener(0) failed: p=%d err=%v", p, err)
-	}
-}
-
-// §13.1 #15 & #16: Coordinator pubkey TOFU/env pinning rejects hijack, allows old-key-signed rotation; prod rejects ws://.
-func TestCoordinatorPubKeyPinAndWSSValidation(t *testing.T) {
-	dir := t.TempDir()
-	pub1, priv1, _, _ := protocol.GenerateKeyPair()
-	pub2, _, _, _ := protocol.GenerateKeyPair()
-	pubEvil, privEvil, _, _ := protocol.GenerateKeyPair()
-	pub1Hex := hex.EncodeToString(pub1)
-	pub2Hex := hex.EncodeToString(pub2)
-	pubEvilHex := hex.EncodeToString(pubEvil)
-
-	// First connect pins pub1 via TOFU
-	if err := identity.VerifyOrPinCoordinatorPubKey(dir, pub1Hex, ""); err != nil {
-		t.Fatalf("TOFU pin failed: %v", err)
-	}
-	// Same key succeeds
-	if err := identity.VerifyOrPinCoordinatorPubKey(dir, pub1Hex, ""); err != nil {
-		t.Fatalf("matching pinned key failed: %v", err)
-	}
-	// Hijacked/changed key MUST be rejected!
-	if err := identity.VerifyOrPinCoordinatorPubKey(dir, pubEvilHex, ""); err == nil {
-		t.Fatalf("expected hijacked coordinator pubkey to be rejected")
-	}
-	// Forged rotation signature MUST be rejected
-	forgedSig := protocol.SignCoordKeyRotation(privEvil, pub2)
-	if err := identity.RotatePinnedCoordinatorPubKey(dir, pub1Hex, pub2Hex, hex.EncodeToString(forgedSig)); err == nil {
-		t.Fatalf("expected forged coordinator key rotation to fail")
-	}
-	// Legitimate rotation signed by priv1 MUST succeed and update coordinator.pin
-	validSig := protocol.SignCoordKeyRotation(priv1, pub2)
-	if err := identity.RotatePinnedCoordinatorPubKey(dir, pub1Hex, pub2Hex, hex.EncodeToString(validSig)); err != nil {
-		t.Fatalf("valid coordinator key rotation failed: %v", err)
-	}
-	if err := identity.VerifyOrPinCoordinatorPubKey(dir, pub2Hex, ""); err != nil {
-		t.Fatalf("rotated pinned key should now be accepted: %v", err)
 	}
 }

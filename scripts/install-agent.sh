@@ -1001,6 +1001,7 @@ Usage: ./agent <command>
   status           Show service status
   logs [--follow]  Show recent service logs, optionally follow them
   version          Show the installed Agent version
+  show-key         Print the saved account access key
   upgrade          Pull and apply the configured image (Docker installs)
   uninstall | delete
                    Remove the service and binary, keeping config and node data
@@ -1038,6 +1039,7 @@ if [ -f "$DOCKER_DIR/compose.yaml" ] || { [ -d "$DOCKER_DIR" ] && [ ! -x "$BIN_P
         docker_agent_compose logs --tail 50
       else err "Usage: ./agent logs [--follow]."; fi ;;
     version) docker_agent_compose run --rm --no-deps byflx-agent -version ;;
+    show-key) docker_agent_compose exec -T byflx-agent /byflx-agent -show-key ;;
     delete|uninstall) docker_agent_compose down ;;
     purge)
       [ "$(id -u)" -eq 0 ] || as_root "$MANAGER_PATH" purge
@@ -1078,6 +1080,12 @@ case "$command_name" in
   version)
     [ -x "$BIN_PATH" ] || err "Agent binary not found at $BIN_PATH."
     exec "$BIN_PATH" -version
+    ;;
+  show-key)
+    [ "$(id -u)" -eq 0 ] || as_root "$MANAGER_PATH" show-key
+    resolve_install_layout
+    [ -x "$BIN_PATH" ] || err "Agent binary not found at $BIN_PATH."
+    exec "$BIN_PATH" -show-key -data-dir "$DATA_DIR"
     ;;
   start|run|stop|restart|status)
     if [ ! -f "$UNIT_PATH" ] || [ ! -d /run/systemd/system ]; then

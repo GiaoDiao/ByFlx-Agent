@@ -27,6 +27,8 @@ const (
 	CapHashPathV1      = "hash_path_v1"
 	CapSignedUpgradeV1 = "signed_upgrade_v1"
 	CapConfigAckV1     = "config_ack_v1"
+	CapQuotaSnapshot   = "quota_snapshot_v1"
+	CapTaskReady       = "task_ready_v1"
 )
 
 // HasCapability reports whether caps contains target.
@@ -81,13 +83,6 @@ type AuthPayload struct {
 	GeoHint             string      `json:"geo_hint,omitempty"` // dev-only hint when GeoLite2 mmdb is absent
 }
 
-// AuthChallengePayload is sent by Coordinator -> Agent during WS authentication.
-// Agents also remain backward-compatible with legacy plain-string auth_challenge payloads.
-type AuthChallengePayload struct {
-	Challenge           string   `json:"challenge"`
-	CoordinatorProbeIPs []string `json:"coordinator_probe_ips,omitempty"`
-}
-
 type AuthAckPayload struct {
 	LimitsSynced           bool                  `json:"limits_synced,omitempty"`
 	NodeID                 string                `json:"node_id"`
@@ -106,12 +101,20 @@ type AuthAckPayload struct {
 }
 
 type HeartbeatPayload struct {
-	Status           string `json:"status"` // "idle" | "busy" | "quota_sleep"
-	RemDailyBytes    uint64 `json:"rem_daily_bytes"`
-	RemMonthlyBytes  uint64 `json:"rem_monthly_bytes"`
-	UsedDailyBytes   uint64 `json:"used_daily_bytes"`
-	UsedMonthlyBytes uint64 `json:"used_monthly_bytes"`
-	HostBusy         bool   `json:"host_busy"`
+	Status           string         `json:"status"` // "idle" | "busy" | "quota_sleep"
+	RemDailyBytes    uint64         `json:"rem_daily_bytes"`
+	RemMonthlyBytes  uint64         `json:"rem_monthly_bytes"`
+	UsedDailyBytes   uint64         `json:"used_daily_bytes"`
+	UsedMonthlyBytes uint64         `json:"used_monthly_bytes"`
+	HostBusy         bool           `json:"host_busy"`
+	Quota            *QuotaSnapshot `json:"quota,omitempty"`
+}
+
+// QuotaSnapshot accompanies remaining bytes that already include local reservations.
+type QuotaSnapshot struct {
+	ReservedBytes    uint64   `json:"reserved_bytes"`
+	OverheadBPS      uint64   `json:"overhead_bps"`
+	AccountedTaskIDs []string `json:"accounted_task_ids,omitempty"`
 }
 
 type TaskAssignPayload struct {
@@ -124,8 +127,19 @@ type TaskAssignPayload struct {
 	ExpectedPeerIP string    `json:"expected_peer_ip,omitempty"` // ONLY sent to listener for pre-TLS IP filter
 	SecretVersion  int       `json:"secret_version,omitempty"`
 	UseHashPath    bool      `json:"use_hash_path,omitempty"` // true when listener supports hash_path_v1
+	ListenerReady  bool      `json:"listener_ready,omitempty"`
 	Token          TaskToken `json:"token"`
 	SeedHex        string    `json:"seed_hex,omitempty"` // ONLY populated for Sender A! Never sent to B!
+}
+
+type TaskSignal struct {
+	TaskID string `json:"task_id"`
+}
+
+// TransferProgress is cumulative application payload per control connection.
+type TransferProgress struct {
+	SentBytes     uint64 `json:"sent_bytes"`
+	ReceivedBytes uint64 `json:"received_bytes"`
 }
 
 // TransferTelemetry contains measurements made by the reporting Agent.
@@ -152,6 +166,19 @@ type ReceiptSubmitPayload struct {
 	Telemetry  *TransferTelemetry `json:"telemetry,omitempty"`
 	SigA       string             `json:"sig_a"` // hex 64B
 	SigB       string             `json:"sig_b"` // hex 64B
+}
+
+type ReceiptAckPayload struct {
+	TaskID         string `json:"task_id"`
+	OK             bool   `json:"ok"`
+	Retryable      bool   `json:"retryable,omitempty"`
+	Error          string `json:"error,omitempty"`
+	ReceiptHash    string `json:"receipt_hash,omitempty"`
+	SenderReward   string `json:"sender_reward,omitempty"`
+	ReceiverReward string `json:"receiver_reward,omitempty"`
+	SpeedBps       uint64 `json:"speed_bps"`
+	SpeedTier      string `json:"speed_tier"`
+	SpeedMultMilli int    `json:"speed_mult_milli"`
 }
 
 type ConfigPushPayload struct {
@@ -196,12 +223,6 @@ type PortChangedPayload struct {
 	ListenPort    int    `json:"listen_port"`
 	AdvertisePort int    `json:"advertise_port"`
 	Error         string `json:"error,omitempty"`
-}
-
-// CoordKeyRotatePayload is pushed by Coordinator -> Agent when rotating its signing key (§4.7.6).
-type CoordKeyRotatePayload struct {
-	NewPubKeyHex string `json:"new_pub_key_hex"`
-	OldKeySigHex string `json:"old_key_sig_hex"`
 }
 
 type KickBlockedPayload struct {

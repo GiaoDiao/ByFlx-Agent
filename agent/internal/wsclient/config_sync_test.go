@@ -50,7 +50,7 @@ func TestLiveConfigAppliesAndAcknowledgesListenerChanges(t *testing.T) {
 		if json.Unmarshal(raw, &env) != nil || json.Unmarshal(env.Payload, &auth) != nil || !protocol.HasCapability(auth.Capabilities, protocol.CapConfigAckV1) {
 			return
 		}
-		ack, _ := protocol.MarshalEnvelope("auth_ack", protocol.AuthAckPayload{NodeID: id.NodeID, EffectiveLimits: limits})
+		ack, _ := protocol.MarshalEnvelope("auth_ack", protocol.AuthAckPayload{NodeID: id.NodeID, CoordinatorPub: testTaskSigningPub, EffectiveLimits: limits})
 		if ws.Write(ctx, websocket.MessageText, ack) != nil {
 			return
 		}

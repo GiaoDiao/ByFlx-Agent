@@ -2,7 +2,6 @@ package wsclient
 
 import (
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -112,14 +111,12 @@ func TestAuthChallengePreloadsCoordinatorProbeIPsAndKeepaliveDetectsSilentPeer(t
 			return
 		}
 		// Send auth_ack
-		coordPub, _, _, _ := protocol.GenerateKeyPair()
 		rawAck, _ := protocol.MarshalEnvelope("auth_ack", protocol.AuthAckPayload{
+			CoordinatorPub: testTaskSigningPub,
 			NodeID:         id.NodeID,
 			AccountAlias:   "testnode",
-			CoordinatorPub: string([]byte{}),
 			Reachability:   "public",
 		})
-		_ = coordPub
 		if err := conn.Write(r.Context(), websocket.MessageText, rawAck); err != nil {
 			return
 		}
@@ -171,119 +168,6 @@ func TestIsRunningAsRootCallable(t *testing.T) {
 	_ = IsRunningAsRoot()
 }
 
-func TestAuthChallengeHandshakeKeyRotationAndForgedFailClosed(t *testing.T) {
-	key, err := protocol.GenerateAccessKey()
-	if err != nil {
-		t.Fatal(err)
-	}
-	oldPub, oldPriv, _, _ := protocol.GenerateKeyPair()
-	newPub, _, _, _ := protocol.GenerateKeyPair()
-	_, evilPriv, _, _ := protocol.GenerateKeyPair()
-	oldHex := hex.EncodeToString(oldPub)
-	newHex := hex.EncodeToString(newPub)
-	validRotSigHex := hex.EncodeToString(protocol.SignCoordKeyRotation(oldPriv, newPub))
-	forgedRotSigHex := hex.EncodeToString(protocol.SignCoordKeyRotation(evilPriv, newPub))
-
-	runScenario := func(t *testing.T, rotSigHex string, closeAfterAck bool) (bool, error, []string) {
-		t.Helper()
-		dir := t.TempDir()
-		id, err := identity.LoadOrCreate(dir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		// Pre-pin old Coordinator public key
-		if err := identity.VerifyOrPinCoordinatorPubKey(dir, oldHex, ""); err != nil {
-			t.Fatalf("pre-pin old key: %v", err)
-		}
-		q := quota.NewGuard(dir, protocol.LocalLimits{})
-		tr := transport.NewEngine(id, q, "")
-
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			conn, err := websocket.Accept(w, r, nil)
-			if err != nil {
-				return
-			}
-			defer conn.CloseNow()
-
-			if _, _, err := conn.Read(r.Context()); err != nil {
-				return
-			}
-			challenge := "FLUXNET_AGENT_AUTH_V1:" + protocol.RandomHex(32)
-			rawCh, _ := json.Marshal(struct {
-				Type                string   `json:"type"`
-				Payload             string   `json:"payload"`
-				CoordinatorProbeIPs []string `json:"coordinator_probe_ips,omitempty"`
-				CoordinatorPub      string   `json:"coordinator_pub,omitempty"`
-				CoordinatorPubPrev  string   `json:"coordinator_pub_prev,omitempty"`
-				CoordKeyRotateSig   string   `json:"coord_key_rotate_sig,omitempty"`
-			}{
-				Type:                "auth_challenge",
-				Payload:             challenge,
-				CoordinatorProbeIPs: []string{"198.51.100.77"},
-				CoordinatorPub:      newHex,
-				CoordinatorPubPrev:  oldHex,
-				CoordKeyRotateSig:   rotSigHex,
-			})
-			if err := conn.Write(r.Context(), websocket.MessageText, rawCh); err != nil {
-				return
-			}
-			if _, _, err := conn.Read(r.Context()); err != nil {
-				return
-			}
-			rawAck, _ := protocol.MarshalEnvelope("auth_ack", protocol.AuthAckPayload{
-				NodeID:         id.NodeID,
-				AccountAlias:   "rot-test",
-				CoordinatorPub: newHex,
-				Reachability:   "public",
-			})
-			if err := conn.Write(r.Context(), websocket.MessageText, rawAck); err != nil {
-				return
-			}
-			if closeAfterAck {
-				time.Sleep(50 * time.Millisecond)
-				_ = conn.Close(websocket.StatusNormalClosure, "done")
-			} else {
-				_, _, _ = conn.Read(r.Context())
-			}
-		}))
-		defer srv.Close()
-
-		cli := NewClient(Config{
-			ServerURL:        "ws" + strings.TrimPrefix(srv.URL, "http"),
-			FluxToken:        key,
-			DataDir:          dir,
-			DevMode:          false, // Production pin enforcement!
-			PingInterval:     time.Second,
-			PingTimeout:      time.Second,
-			HandshakeTimeout: 2 * time.Second,
-		}, id, q, tr)
-
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		fatal, runErr := cli.runOnce(ctx)
-		pins, _ := identity.LoadPinnedCoordinatorPubKeys(dir)
-		return fatal, runErr, pins
-	}
-
-	// (a) Valid coord_key_rotate_sig in auth_challenge seamlessly rotates pin and passes auth_ack (fatal=false on clean close)
-	fatalOK, errOK, pinsOK := runScenario(t, validRotSigHex, true)
-	if fatalOK {
-		t.Fatalf("expected valid handshake key rotation to pass auth_ack (fatal=false), got fatal=true err=%v", errOK)
-	}
-	if len(pinsOK) != 2 || pinsOK[0] != newHex || pinsOK[1] != oldHex {
-		t.Fatalf("expected rotated pins [new, old], got %v", pinsOK)
-	}
-
-	// (b) Forged coord_key_rotate_sig MUST NOT update coordinator.pin and MUST fail closed at auth_ack (fatal=true)
-	fatalBad, errBad, pinsBad := runScenario(t, forgedRotSigHex, false)
-	if !fatalBad || errBad == nil {
-		t.Fatalf("expected forged handshake key rotation to fail closed with fatal=true, got fatal=%v err=%v", fatalBad, errBad)
-	}
-	if len(pinsBad) != 1 || pinsBad[0] != oldHex {
-		t.Fatalf("forged rotation must leave original pin untouched, got %v", pinsBad)
-	}
-}
-
 func TestKeepaliveHealthyIdleSurvivesAndReadTimeoutFiresWhenSilent(t *testing.T) {
 	key, err := protocol.GenerateAccessKey()
 	if err != nil {
@@ -320,9 +204,10 @@ func TestKeepaliveHealthyIdleSurvivesAndReadTimeoutFiresWhenSilent(t *testing.T)
 				return
 			}
 			rawAck, _ := protocol.MarshalEnvelope("auth_ack", protocol.AuthAckPayload{
-				NodeID:       id.NodeID,
-				AccountAlias: "idle-ok",
-				Reachability: "public",
+				CoordinatorPub: testTaskSigningPub,
+				NodeID:         id.NodeID,
+				AccountAlias:   "idle-ok",
+				Reachability:   "public",
 			})
 			if err := conn.Write(r.Context(), websocket.MessageText, rawAck); err != nil {
 				return
@@ -387,9 +272,10 @@ func TestKeepaliveHealthyIdleSurvivesAndReadTimeoutFiresWhenSilent(t *testing.T)
 				return
 			}
 			rawAck, _ := protocol.MarshalEnvelope("auth_ack", protocol.AuthAckPayload{
-				NodeID:       id.NodeID,
-				AccountAlias: "silent-read-timeout",
-				Reachability: "public",
+				CoordinatorPub: testTaskSigningPub,
+				NodeID:         id.NodeID,
+				AccountAlias:   "silent-read-timeout",
+				Reachability:   "public",
 			})
 			_ = conn.Write(r.Context(), websocket.MessageText, rawAck)
 			<-hold
@@ -459,6 +345,7 @@ func TestLocalConfigFingerprintSyncLifecycleAndPaceDefault(t *testing.T) {
 			return
 		}
 		rawAck, _ := protocol.MarshalEnvelope("auth_ack", protocol.AuthAckPayload{
+			CoordinatorPub:  testTaskSigningPub,
 			NodeID:          id.NodeID,
 			AccountAlias:    "sync-test",
 			Reachability:    "public",

@@ -158,37 +158,37 @@ func (e *Engine) IsCoordinatorIP(ip string) bool {
 }
 
 var blockedOutboundPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"),          // RFC 1122 "this network"
-	netip.MustParsePrefix("10.0.0.0/8"),         // RFC 1918
-	netip.MustParsePrefix("100.64.0.0/10"),      // RFC 6598 CGNAT
-	netip.MustParsePrefix("127.0.0.0/8"),        // Loopback
-	netip.MustParsePrefix("169.254.0.0/16"),     // Link-local / Cloud metadata
-	netip.MustParsePrefix("172.16.0.0/12"),      // RFC 1918
-	netip.MustParsePrefix("192.0.0.0/24"),       // IETF protocol assignments
-	netip.MustParsePrefix("192.0.2.0/24"),       // TEST-NET-1
-	netip.MustParsePrefix("192.88.99.0/24"),     // Deprecated 6to4 relay anycast
-	netip.MustParsePrefix("192.168.0.0/16"),     // RFC 1918
-	netip.MustParsePrefix("198.18.0.0/15"),      // Benchmarking
-	netip.MustParsePrefix("198.51.100.0/24"),    // TEST-NET-2
-	netip.MustParsePrefix("203.0.113.0/24"),     // TEST-NET-3
-	netip.MustParsePrefix("224.0.0.0/4"),        // Multicast
-	netip.MustParsePrefix("240.0.0.0/4"),        // Reserved / Broadcast
-	netip.MustParsePrefix("::/128"),             // Unspecified
-	netip.MustParsePrefix("::1/128"),            // Loopback
-	netip.MustParsePrefix("64:ff9b::/96"),       // NAT64 well-known
-	netip.MustParsePrefix("64:ff9b:1::/48"),     // NAT64 local-use
-	netip.MustParsePrefix("100::/64"),           // Discard-only
-	netip.MustParsePrefix("2001::/32"),          // Teredo tunneling
-	netip.MustParsePrefix("2001:2::/48"),        // Benchmarking
-	netip.MustParsePrefix("2001:10::/28"),       // ORCHID
-	netip.MustParsePrefix("2001:20::/28"),       // ORCHIDv2
-	netip.MustParsePrefix("2001:db8::/32"),      // Documentation
-	netip.MustParsePrefix("2002::/16"),          // 6to4 tunneling
-	netip.MustParsePrefix("3fff::/20"),          // RFC 9637 Documentation
-	netip.MustParsePrefix("fc00::/7"),           // ULA
-	netip.MustParsePrefix("fe80::/10"),          // Link-local
-	netip.MustParsePrefix("fec0::/10"),          // Deprecated site-local
-	netip.MustParsePrefix("ff00::/8"),           // Multicast
+	netip.MustParsePrefix("0.0.0.0/8"),       // RFC 1122 "this network"
+	netip.MustParsePrefix("10.0.0.0/8"),      // RFC 1918
+	netip.MustParsePrefix("100.64.0.0/10"),   // RFC 6598 CGNAT
+	netip.MustParsePrefix("127.0.0.0/8"),     // Loopback
+	netip.MustParsePrefix("169.254.0.0/16"),  // Link-local / Cloud metadata
+	netip.MustParsePrefix("172.16.0.0/12"),   // RFC 1918
+	netip.MustParsePrefix("192.0.0.0/24"),    // IETF protocol assignments
+	netip.MustParsePrefix("192.0.2.0/24"),    // TEST-NET-1
+	netip.MustParsePrefix("192.88.99.0/24"),  // Deprecated 6to4 relay anycast
+	netip.MustParsePrefix("192.168.0.0/16"),  // RFC 1918
+	netip.MustParsePrefix("198.18.0.0/15"),   // Benchmarking
+	netip.MustParsePrefix("198.51.100.0/24"), // TEST-NET-2
+	netip.MustParsePrefix("203.0.113.0/24"),  // TEST-NET-3
+	netip.MustParsePrefix("224.0.0.0/4"),     // Multicast
+	netip.MustParsePrefix("240.0.0.0/4"),     // Reserved / Broadcast
+	netip.MustParsePrefix("::/128"),          // Unspecified
+	netip.MustParsePrefix("::1/128"),         // Loopback
+	netip.MustParsePrefix("64:ff9b::/96"),    // NAT64 well-known
+	netip.MustParsePrefix("64:ff9b:1::/48"),  // NAT64 local-use
+	netip.MustParsePrefix("100::/64"),        // Discard-only
+	netip.MustParsePrefix("2001::/32"),       // Teredo tunneling
+	netip.MustParsePrefix("2001:2::/48"),     // Benchmarking
+	netip.MustParsePrefix("2001:10::/28"),    // ORCHID
+	netip.MustParsePrefix("2001:20::/28"),    // ORCHIDv2
+	netip.MustParsePrefix("2001:db8::/32"),   // Documentation
+	netip.MustParsePrefix("2002::/16"),       // 6to4 tunneling
+	netip.MustParsePrefix("3fff::/20"),       // RFC 9637 Documentation
+	netip.MustParsePrefix("fc00::/7"),        // ULA
+	netip.MustParsePrefix("fe80::/10"),       // Link-local
+	netip.MustParsePrefix("fec0::/10"),       // Deprecated site-local
+	netip.MustParsePrefix("ff00::/8"),        // Multicast
 }
 
 // IsPublicGlobalUnicast reports whether addr is a routable public unicast IP (blocking loopback, RFC1918,
@@ -616,6 +616,16 @@ func (e *Engine) consumeProbeNonce(nonce string) bool {
 
 // ExecuteTask runs a single Coordinator-assigned transfer task (either dialing or listening).
 func (e *Engine) ExecuteTask(ctx context.Context, assign protocol.TaskAssignPayload) (res TaskResult) {
+	return e.ExecuteTaskWithProgress(ctx, assign, nil, nil)
+}
+
+type progressKey struct{}
+
+// ExecuteTaskWithProgress reports listener readiness and the actual application bytes moved.
+func (e *Engine) ExecuteTaskWithProgress(ctx context.Context, assign protocol.TaskAssignPayload, ready func(), progress func(uint64)) (res TaskResult) {
+	if progress != nil {
+		ctx = context.WithValue(ctx, progressKey{}, progress)
+	}
 	tok := assign.Token
 	coordPub := e.getCoordPub()
 	if len(coordPub) != ed25519.PublicKeySize {
@@ -651,6 +661,9 @@ func (e *Engine) ExecuteTask(ctx context.Context, assign protocol.TaskAssignPayl
 		taskCtx, taskCancel := context.WithCancel(ctx)
 		defer taskCancel()
 		ch := e.registerPendingWithContext(taskCtx, assign)
+		if ready != nil {
+			ready()
+		}
 		deadline := time.Until(time.Unix(tok.ExpiresUnix, 0))
 		if deadline <= 0 {
 			deadline = 5 * time.Second
@@ -678,10 +691,12 @@ func (e *Engine) ExecuteTask(ctx context.Context, assign protocol.TaskAssignPayl
 	}
 
 	// Small delay when dialing so the listener registers its pending task cleanly
-	select {
-	case <-time.After(120 * time.Millisecond):
-	case <-ctx.Done():
-		return TaskResult{TaskID: tok.TaskID, Stage: "timeout", Err: ctx.Err()}
+	if !assign.ListenerReady {
+		select {
+		case <-time.After(120 * time.Millisecond):
+		case <-ctx.Done():
+			return TaskResult{TaskID: tok.TaskID, Stage: "timeout", Err: ctx.Err()}
+		}
 	}
 
 	if assign.UseHashPath || assign.HashPath != "" {
@@ -706,6 +721,8 @@ func (e *Engine) dialHashPath(ctx context.Context, assign protocol.TaskAssignPay
 	}
 	conn := tls.Client(raw, tlsCfg)
 	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = raw.Close() })
+	defer stop()
 	_ = conn.SetDeadline(time.Unix(tok.ExpiresUnix, 0))
 	handshake := TaskResult{TaskID: tok.TaskID, Stage: "handshake", Telemetry: &protocol.TransferTelemetry{DialMs: &dialMs}}
 	if err := conn.HandshakeContext(ctx); err != nil {
@@ -775,6 +792,8 @@ func (e *Engine) dialLegacy(ctx context.Context, assign protocol.TaskAssignPaylo
 	}
 	conn := tls.Client(raw, tlsCfg)
 	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = raw.Close() })
+	defer stop()
 	_ = conn.SetDeadline(time.Unix(tok.ExpiresUnix, 0))
 	handshake := TaskResult{TaskID: tok.TaskID, Stage: "handshake", Telemetry: &protocol.TransferTelemetry{DialMs: &dialMs}}
 	if err := conn.HandshakeContext(ctx); err != nil {
@@ -1062,6 +1081,7 @@ func (e *Engine) sendStream(ctx context.Context, conn net.Conn, assign protocol.
 
 	chunks := protocol.ChunkCount(tok.TotalBytes)
 	var sent uint64
+	progress, _ := ctx.Value(progressKey{}).(func(uint64))
 	var streamEnd time.Time
 	defer func() {
 		attachMeasurements(&result, start, streamEnd, sent, nil)
@@ -1078,6 +1098,9 @@ func (e *Engine) sendStream(ctx context.Context, conn net.Conn, assign protocol.
 		written, err := conn.Write(buf[:n])
 		if written > 0 {
 			sent += uint64(written)
+			if progress != nil {
+				progress(uint64(written))
+			}
 		}
 		if err != nil {
 			return TaskResult{TaskID: tok.TaskID, Err: fmt.Errorf("write chunk %d: %w", i, err)}
@@ -1120,6 +1143,7 @@ func (e *Engine) receiveStream(ctx context.Context, conn net.Conn, assign protoc
 
 	remaining := tok.TotalBytes
 	var recvd uint64
+	progress, _ := ctx.Value(progressKey{}).(func(uint64))
 	var streamEnd time.Time
 	var ttfb *int
 	defer func() {
@@ -1137,6 +1161,9 @@ func (e *Engine) receiveStream(ctx context.Context, conn net.Conn, assign protoc
 				ttfb = &ms
 			}
 			recvd += uint64(n)
+			if progress != nil {
+				progress(uint64(n))
+			}
 			if err := e.quota.WaitRecvBandwidth(ctx, n); err != nil {
 				return TaskResult{TaskID: tok.TaskID, Err: err}
 			}

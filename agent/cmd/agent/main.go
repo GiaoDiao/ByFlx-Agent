@@ -33,6 +33,7 @@ var (
 func main() {
 	var (
 		showVersion        = flag.Bool("version", false, "Print ByFlx Agent version and exit")
+		showKey            = flag.Bool("show-key", false, "Print the saved account access key to stdout and exit")
 		runHealthcheck     = flag.Bool("healthcheck", false, "Check local status.json health (for Docker HEALTHCHECK) and exit")
 		runUpgrade         = flag.Bool("upgrade", false, "Self-upgrade binary from GitHub Releases and exit")
 		upgradeVersion     = flag.String("upgrade-version", "latest", "Target release tag for -upgrade (e.g. v1.8.0 or latest)")
@@ -51,7 +52,6 @@ func main() {
 		advertiseHost  = flag.String("advertise-host", os.Getenv("ADVERTISE_HOST"), "Optional public host override")
 		tlsCertFile    = flag.String("tls-cert", os.Getenv("TLS_CERT_FILE"), "Optional custom TLS certificate PEM file (BYOC mode)")
 		tlsKeyFile     = flag.String("tls-key", os.Getenv("TLS_KEY_FILE"), "Optional custom TLS private key PEM file (BYOC mode)")
-		coordPubKeyPin = flag.String("coord-pubkey-pin", os.Getenv("COORD_PUBKEY_PIN"), "Optional expected Coordinator Ed25519 public key hex pin")
 		coordProbeIPs  = flag.String("coord-probe-ips", os.Getenv("COORD_PROBE_IPS"), "Optional comma-separated Coordinator outbound probe IPs (for CDN/reverse-proxy setups)")
 		dataDir        = flag.String("data-dir", envOr("DATA_DIR", "./data"), "Directory for access.key, fluxnet.key, endpoint.key, tls.crt, and quota.json")
 		dailyGB        = flag.Float64("daily-gb", envFloat("DAILY_LIMIT_GB", 3.0), "Local hard daily limit in GiB (0 = unlimited)")
@@ -79,6 +79,16 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Println("ok")
+		return
+	}
+
+	if *showKey {
+		key, err := wsclient.ReadSavedAccessKey(*dataDir)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "show key: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println(key)
 		return
 	}
 
@@ -203,7 +213,6 @@ func main() {
 		Timezone:              detectedTZ,
 		GeoHint:               *geoHint,
 		GitHubRepo:            *githubRepo,
-		CoordPubKeyPin:        *coordPubKeyPin,
 		CoordProbeIPs:         splitCSV(*coordProbeIPs),
 		AllowRemoteUpgrade:    *allowRemoteUpgrade,
 		DevMode:               effectiveDev,

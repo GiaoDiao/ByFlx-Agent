@@ -228,9 +228,10 @@ func TestAuthAckAccessKeyDoesNotOverwriteLocalKey(t *testing.T) {
 		// Construct auth_ack JSON with a legacy access_key field without referencing
 		// protocol.AuthAckPayload.AccessKey so the agent remains decoupled after removal.
 		msg, err := protocol.MarshalEnvelope("auth_ack", map[string]any{
-			"node_id":       id.NodeID,
-			"account_alias": "Test Agent",
-			"access_key":    serverInjectedKey,
+			"coordinator_pub": testTaskSigningPub,
+			"node_id":         id.NodeID,
+			"account_alias":   "Test Agent",
+			"access_key":      serverInjectedKey,
 		})
 		if err != nil {
 			t.Error(err)

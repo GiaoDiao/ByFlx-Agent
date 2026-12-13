@@ -10,6 +10,8 @@ Official public release repository for **ByFlx Agent** (`byflx.com`) — lightwe
 
 ## 一键安装 / Quick Install
 
+Agent 通过标准 `wss://` 连接主站，安装时使用账号的 `BYFLX_KEY`。节点身份由 Agent 自动生成并保存。
+
 ### Linux / macOS
 
 从 GitHub Release 下载与你的二进制版本对应的安装器。在 root 终端执行，普通账号可用 sudo bash 执行最后一步。
@@ -61,6 +63,14 @@ docker run -d --name byflx-agent --restart unless-stopped \
 直连节点需在宿主机防火墙和云安全组放行映射的 TCP 端口。只需出站连接时，删除 `--publish 49152:49152/tcp`，并添加 `--env LISTEN_PORT=0 --env ADVERTISE_PORT=0`。网页若修改容器监听端口，需要在重建容器时同步调整端口映射。
 
 已用 Compose 部署的节点可继续从原安装目录管理。使用 `install-agent.sh --docker` 安装的节点默认在 `/opt/byflx/docker`，管理入口为 `/opt/byflx/agent`。
+
+## 查看 Agent 保存的账号接入密钥
+
+- Linux / macOS 安装目录内执行 `./agent show-key`。手动运行的 Agent 可以执行 `./byflx-agent -show-key -data-dir /path/to/data`。
+- Docker 执行 `docker exec byflx-agent /byflx-agent -show-key`。
+- Windows 在管理员 PowerShell 执行 `& "$env:ProgramData\ByFlx\bin\byflx-agent.exe" -show-key -data-dir "$env:ProgramData\ByFlx\data"`。自定义安装时使用实际的程序和数据路径。
+
+命令会在当前终端显示本机保存的完整密钥。主站重置过账号密钥时，本机显示的是已保存的值。
 
 ## 支持平台
 

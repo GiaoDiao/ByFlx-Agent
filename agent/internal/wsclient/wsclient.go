@@ -62,7 +62,6 @@ type Config struct {
 	Timezone              string
 	GeoHint               string
 	GitHubRepo            string
-	CoordPubKeyPin        string
 	CoordProbeIPs         []string
 	AllowRemoteUpgrade    bool
 	DevMode               bool
@@ -94,13 +93,14 @@ type Client struct {
 	probeError       string
 	portError        string
 	clockSkewSec     int64
-	coordPubHex      string
 	secPolicy        protocol.AgentRuntimeSecurity
 	localConfigHash  string
 	syncedConfigHash string
 
 	receiptMu       sync.Mutex
 	pendingReceipts map[string]protocol.ReceiptSubmitPayload
+	receiptWake     chan struct{}
+	heartbeatMu     sync.Mutex
 }
 
 func NewClient(cfg Config, id *identity.Identity, q *quota.Guard, tr *transport.Engine) *Client {
@@ -143,6 +143,7 @@ func NewClient(cfg Config, id *identity.Identity, q *quota.Guard, tr *transport.
 			SecretGraceMinutes:   10,
 		},
 		pendingReceipts: make(map[string]protocol.ReceiptSubmitPayload),
+		receiptWake:     make(chan struct{}, 1),
 	}
 	if tr != nil {
 		tr.SetDevMode(cfg.DevMode)
@@ -313,6 +314,10 @@ func (c *Client) enqueuePendingReceipt(payload protocol.ReceiptSubmitPayload) {
 	c.pendingReceipts[payload.TaskID] = payload
 	c.persistPendingReceiptsLocked()
 	c.receiptMu.Unlock()
+	select {
+	case c.receiptWake <- struct{}{}:
+	default:
+	}
 }
 
 func (c *Client) ackPendingReceipt(taskID string) {
@@ -324,24 +329,57 @@ func (c *Client) ackPendingReceipt(taskID string) {
 	c.receiptMu.Unlock()
 }
 
-func (c *Client) flushPendingReceipts(ctx context.Context, sendCh chan<- []byte) {
-	c.receiptMu.Lock()
-	list := make([]protocol.ReceiptSubmitPayload, 0, len(c.pendingReceipts))
-	for _, r := range c.pendingReceipts {
-		list = append(list, r)
+func (c *Client) retryPendingReceipts(ctx context.Context, sendCh chan<- []byte) {
+	type retry struct {
+		next  time.Time
+		delay time.Duration
 	}
-	c.receiptMu.Unlock()
-
-	for _, r := range list {
-		msg, err := protocol.MarshalEnvelope("receipt_submit", r)
-		if err != nil {
-			continue
+	attempts := make(map[string]retry)
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		now := time.Now()
+		c.receiptMu.Lock()
+		for id := range attempts {
+			if _, ok := c.pendingReceipts[id]; !ok {
+				delete(attempts, id)
+			}
+		}
+		list := make([]protocol.ReceiptSubmitPayload, 0, len(c.pendingReceipts))
+		for _, receipt := range c.pendingReceipts {
+			if !now.Before(attempts[receipt.TaskID].next) {
+				list = append(list, receipt)
+			}
+		}
+		c.receiptMu.Unlock()
+		for _, receipt := range list {
+			msg, err := protocol.MarshalEnvelope("receipt_submit", receipt)
+			if err != nil {
+				continue
+			}
+			select {
+			case sendCh <- msg:
+				delay := min(15*time.Second, max(time.Second, 2*attempts[receipt.TaskID].delay))
+				attempts[receipt.TaskID] = retry{next: time.Now().Add(delay), delay: delay}
+			case <-ctx.Done():
+				return
+			}
 		}
 		select {
-		case sendCh <- msg:
+		case <-ticker.C:
+		case <-c.receiptWake:
 		case <-ctx.Done():
 			return
 		}
+	}
+}
+
+func (c *Client) queueHeartbeat(sendCh chan<- []byte) {
+	c.heartbeatMu.Lock()
+	defer c.heartbeatMu.Unlock()
+	select {
+	case sendCh <- c.heartbeatMessage():
+	default:
 	}
 }
 
@@ -488,6 +526,8 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 	}
 	defer conn.CloseNow()
 	conn.SetReadLimit(1 << 20)
+	sessCtx, sessCancel := context.WithCancel(ctx)
+	defer sessCancel()
 
 	pingInterval := c.cfg.PingInterval
 	if pingInterval <= 0 {
@@ -507,8 +547,6 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 	}
 
 	sendCh := make(chan []byte, 64)
-	sessCtx, sessCancel := context.WithCancel(ctx)
-	defer sessCancel()
 
 	var (
 		authenticated atomic.Bool
@@ -550,7 +588,7 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 		Arch:                runtime.GOARCH,
 		InstallMode:         c.cfg.InstallMode,
 		RunAsRoot:           c.cfg.RunAsRoot,
-		Capabilities:        []string{protocol.CapDuplex, protocol.CapHashPathV1, protocol.CapSignedUpgradeV1, protocol.CapConfigAckV1},
+		Capabilities:        []string{protocol.CapDuplex, protocol.CapHashPathV1, protocol.CapSignedUpgradeV1, protocol.CapConfigAckV1, protocol.CapQuotaSnapshot, protocol.CapTaskReady},
 		EndpointSecret:      hex.EncodeToString(secBytes),
 		SecretVersion:       secVer,
 		TLSSPKISHA256:       spkiHex,
@@ -651,9 +689,34 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 			case <-sessCtx.Done():
 				return
 			case <-ticker.C:
-				hb := c.heartbeatMessage()
+				if authenticated.Load() {
+					c.queueHeartbeat(sendCh)
+				}
+			}
+		}
+	}()
+
+	var sentBytes, receivedBytes atomic.Uint64
+	go func() {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		var last protocol.TransferProgress
+		for {
+			select {
+			case <-sessCtx.Done():
+				return
+			case <-ticker.C:
+				if !authenticated.Load() {
+					continue
+				}
+				current := protocol.TransferProgress{SentBytes: sentBytes.Load(), ReceivedBytes: receivedBytes.Load()}
+				if current == last {
+					continue
+				}
+				msg, _ := protocol.MarshalEnvelope("transfer_progress", current)
 				select {
-				case sendCh <- hb:
+				case sendCh <- msg:
+					last = current
 				default:
 				}
 			}
@@ -665,6 +728,8 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 
 	// Read loop
 	var lastStatusWrite time.Time
+	taskCancels := make(map[string]context.CancelFunc)
+	var taskMu sync.Mutex
 	for {
 		_, data, err := conn.Read(sessCtx)
 		if err != nil {
@@ -683,9 +748,6 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 			Type                string          `json:"type"`
 			Payload             json.RawMessage `json:"payload"`
 			CoordinatorProbeIPs []string        `json:"coordinator_probe_ips,omitempty"`
-			CoordinatorPub      string          `json:"coordinator_pub,omitempty"`
-			CoordinatorPubPrev  string          `json:"coordinator_pub_prev,omitempty"`
-			CoordKeyRotateSig   string          `json:"coord_key_rotate_sig,omitempty"`
 		}
 		if err := json.Unmarshal(data, &env); err != nil {
 			continue
@@ -694,33 +756,16 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 		switch env.Type {
 		case "auth_challenge":
 			var challenge string
-			probeIPs := append([]string(nil), env.CoordinatorProbeIPs...)
 			if err := json.Unmarshal(env.Payload, &challenge); err != nil {
-				var obj protocol.AuthChallengePayload
-				if err2 := json.Unmarshal(env.Payload, &obj); err2 != nil {
-					return false, false, errors.New("invalid node authentication challenge")
-				}
-				challenge = obj.Challenge
-				probeIPs = append(probeIPs, obj.CoordinatorProbeIPs...)
+				return false, false, errors.New("invalid node authentication challenge")
 			}
 			if !strings.HasPrefix(challenge, "FLUXNET_AGENT_AUTH_V1:") ||
 				len(challenge) != len("FLUXNET_AGENT_AUTH_V1:")+64 {
 				return false, false, errors.New("invalid node authentication challenge")
 			}
-			// HD-P0-14: apply CoordinatorProbeIPs (top-level envelope or object payload) immediately BEFORE inbound probe runs.
-			if len(probeIPs) > 0 {
-				c.transport.SetCoordinatorIPs(probeIPs...)
-			}
-			// HD-P0-06: seamlessly verify and apply signed Coordinator dual-key rotation before auth_ack pin check.
-			if env.CoordinatorPub != "" && env.CoordinatorPubPrev != "" && env.CoordKeyRotateSig != "" &&
-				strings.TrimSpace(c.cfg.CoordPubKeyPin) == "" && c.cfg.DataDir != "" {
-				if existingPins, pinErr := identity.LoadPinnedCoordinatorPubKeys(c.cfg.DataDir); pinErr == nil && len(existingPins) > 0 {
-					if rotErr := identity.RotatePinnedCoordinatorPubKey(c.cfg.DataDir, env.CoordinatorPubPrev, env.CoordinatorPub, env.CoordKeyRotateSig); rotErr != nil {
-						log.Printf("[agent %s] SECURITY ALERT: rejected invalid handshake coordinator key rotation: %v", shortID(c.id.NodeID), rotErr)
-					} else {
-						log.Printf("[agent %s] verified and pinned rotated Coordinator public key during handshake", shortID(c.id.NodeID))
-					}
-				}
+			// HD-P0-14: apply CoordinatorProbeIPs immediately BEFORE inbound probe runs.
+			if len(env.CoordinatorProbeIPs) > 0 {
+				c.transport.SetCoordinatorIPs(env.CoordinatorProbeIPs...)
 			}
 			proof := ed25519.Sign(c.id.PrivateKey, []byte(challenge))
 			msg, _ := protocol.MarshalEnvelope("auth_proof", hex.EncodeToString(proof))
@@ -733,21 +778,11 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 		case "auth_ack":
 			var ack protocol.AuthAckPayload
 			if err := json.Unmarshal(env.Payload, &ack); err == nil {
-				// §4.7.6 Coordinator public key pinning (prevent domain-hijack MITM)
-				if ack.CoordinatorPub != "" {
-					if !c.cfg.DevMode || c.cfg.CoordPubKeyPin != "" {
-						if err := identity.VerifyOrPinCoordinatorPubKey(c.cfg.DataDir, ack.CoordinatorPub, c.cfg.CoordPubKeyPin); err != nil {
-							log.Printf("[agent %s] SECURITY ALERT: %v", c.id.NodeID[:8], err)
-							return true, false, err
-						}
-					}
-					if pub, decErr := hex.DecodeString(ack.CoordinatorPub); decErr == nil {
-						c.transport.SetCoordinatorPubKey(pub)
-						c.stateMu.Lock()
-						c.coordPubHex = ack.CoordinatorPub
-						c.stateMu.Unlock()
-					}
+				pub, err := hex.DecodeString(ack.CoordinatorPub)
+				if err != nil || len(pub) != ed25519.PublicKeySize {
+					return false, false, errors.New("invalid Coordinator task signing public key")
 				}
+				c.transport.SetCoordinatorPubKey(pub)
 				c.quota.ApplyRemote(ack.EffectiveLimits)
 				if syncLimits && ack.LimitsSynced {
 					c.markLocalLimitsSynced()
@@ -776,7 +811,7 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 				c.portError = ack.PortError
 				c.clockSkewSec = skewSec
 				c.stateMu.Unlock()
-				authenticated.Store(true)
+				firstAuth := !authenticated.Swap(true)
 				authedAtNano.Store(time.Now().UnixNano())
 				lastStatusWrite = time.Now()
 				c.writeStatus(true)
@@ -799,23 +834,9 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 				}
 				log.Printf("[agent %s] online as %s (%s, reach=%s, stack=%s, mode=%s)",
 					shortID(ack.NodeID), ack.AccountAlias, ack.GeoLabel, ack.Reachability, c.cfg.IPStack, c.cfg.InstallMode)
-				go c.flushPendingReceipts(sessCtx, sendCh)
-			}
-
-		case "coord_key_rotate":
-			var rot protocol.CoordKeyRotatePayload
-			if err := json.Unmarshal(env.Payload, &rot); err == nil {
-				c.stateMu.RLock()
-				oldHex := c.coordPubHex
-				c.stateMu.RUnlock()
-				if err := identity.RotatePinnedCoordinatorPubKey(c.cfg.DataDir, oldHex, rot.NewPubKeyHex, rot.OldKeySigHex); err != nil {
-					log.Printf("[agent %s] SECURITY ALERT: rejected invalid coordinator key rotation: %v", c.id.NodeID[:8], err)
-				} else if newPub, decErr := hex.DecodeString(rot.NewPubKeyHex); decErr == nil {
-					c.transport.SetCoordinatorPubKey(newPub)
-					c.stateMu.Lock()
-					c.coordPubHex = rot.NewPubKeyHex
-					c.stateMu.Unlock()
-					log.Printf("[agent %s] verified and pinned rotated Coordinator public key", c.id.NodeID[:8])
+				if firstAuth {
+					c.queueHeartbeat(sendCh)
+					go c.retryPendingReceipts(sessCtx, sendCh)
 				}
 			}
 
@@ -897,22 +918,24 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 			log.Printf("[agent %s] server error: %s", shortID(c.id.NodeID), string(env.Payload))
 
 		case "receipt_ack":
-			var ack struct {
-				TaskID         string `json:"task_id"`
-				OK             bool   `json:"ok"`
-				SenderReward   string `json:"sender_reward"`
-				ReceiverReward string `json:"receiver_reward"`
-				Error          string `json:"error"`
-			}
+			var ack protocol.ReceiptAckPayload
 			if err := json.Unmarshal(env.Payload, &ack); err == nil {
-				if ack.TaskID != "" {
-					c.ackPendingReceipt(ack.TaskID)
-				}
+				c.handleReceiptAck(ack)
 				if ack.OK {
 					log.Printf("[agent %s] receipt verified task=%s… rewards=(A:%s, B:%s uFlux)", c.id.NodeID[:8], shortID(ack.TaskID), ack.SenderReward, ack.ReceiverReward)
-				} else {
+				} else if !ack.Retryable {
 					log.Printf("[agent %s] receipt rejected task=%s… err=%s", c.id.NodeID[:8], shortID(ack.TaskID), ack.Error)
 				}
+			}
+
+		case "task_cancel":
+			var signal protocol.TaskSignal
+			if json.Unmarshal(env.Payload, &signal) == nil {
+				taskMu.Lock()
+				if cancel := taskCancels[signal.TaskID]; cancel != nil {
+					cancel()
+				}
+				taskMu.Unlock()
 			}
 
 		case "task_assign":
@@ -926,7 +949,14 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 			} else {
 				slot = &c.recvBusy
 			}
+			taskMu.Lock()
+			id := assign.Token.TaskID
+			if taskCancels[id] != nil {
+				taskMu.Unlock()
+				continue
+			}
 			if !slot.CompareAndSwap(false, true) {
+				taskMu.Unlock()
 				failMsg, _ := protocol.MarshalEnvelope("task_failed", protocol.TaskDiagnosticPayload{
 					TaskID: assign.Token.TaskID,
 					Stage:  "busy",
@@ -937,8 +967,29 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 				}
 				continue
 			}
-			go c.handleTask(sessCtx, assign, slot, sendCh)
+			taskCtx, cancel := context.WithDeadline(sessCtx, time.Unix(assign.Token.ExpiresUnix, 0))
+			taskCancels[id] = cancel
+			taskMu.Unlock()
+			bytes := &receivedBytes
+			if assign.Role == "sender" {
+				bytes = &sentBytes
+			}
+			go func() {
+				defer cancel()
+				c.handleTask(sessCtx, taskCtx, assign, sendCh, func(n uint64) { bytes.Add(n) }, func() {
+					taskMu.Lock()
+					delete(taskCancels, id)
+					slot.Store(false)
+					taskMu.Unlock()
+				})
+			}()
 		}
+	}
+}
+
+func (c *Client) handleReceiptAck(ack protocol.ReceiptAckPayload) {
+	if ack.TaskID != "" && (ack.OK || !ack.Retryable) {
+		c.ackPendingReceipt(ack.TaskID)
 	}
 }
 
@@ -1015,7 +1066,7 @@ func (c *Client) performSecretRotation(ctx context.Context, sendCh chan<- []byte
 }
 
 func (c *Client) heartbeatMessage() []byte {
-	usedD, usedM, remD, remM, exhausted := c.quota.Snapshot()
+	usedD, usedM, remD, remM, exhausted, quota := c.quota.HeartbeatQuota()
 	st := "idle"
 	if exhausted {
 		st = "quota_sleep"
@@ -1028,6 +1079,7 @@ func (c *Client) heartbeatMessage() []byte {
 		RemMonthlyBytes:  remM,
 		UsedDailyBytes:   usedD,
 		UsedMonthlyBytes: usedM,
+		Quota:            quota,
 	})
 	return hb
 }
@@ -1077,11 +1129,25 @@ func (c *Client) handleHotPortSwitch(ctx context.Context, sendCh chan<- []byte, 
 	return bindErrStr
 }
 
-func (c *Client) handleTask(ctx context.Context, assign protocol.TaskAssignPayload, slot *atomic.Bool, sendCh chan<- []byte) {
-	defer slot.Store(false)
-
-	res := c.transport.ExecuteTask(ctx, assign)
+func (c *Client) handleTask(ctx, taskCtx context.Context, assign protocol.TaskAssignPayload, sendCh chan<- []byte, progress func(uint64), release func()) {
+	var ready func()
+	if assign.ListenerReady {
+		ready = func() {
+			msg, _ := protocol.MarshalEnvelope("task_ready", protocol.TaskSignal{TaskID: assign.Token.TaskID})
+			select {
+			case sendCh <- msg:
+			case <-taskCtx.Done():
+			}
+		}
+	}
+	res := c.transport.ExecuteTaskWithProgress(taskCtx, assign, ready, progress)
+	// A terminal report can immediately cause the Coordinator to assign the next task.
+	release()
+	c.queueHeartbeat(sendCh)
 	if res.Err != nil {
+		if errors.Is(taskCtx.Err(), context.Canceled) {
+			return
+		}
 		log.Printf("[agent %s] task %s (%s) failed: %v", c.id.NodeID[:8], shortID(assign.Token.TaskID), assign.Role, res.Err)
 		failMsg, _ := protocol.MarshalEnvelope("task_failed", protocol.TaskDiagnosticPayload{
 			TaskID: res.TaskID, Stage: res.Stage, Telemetry: res.Telemetry,
@@ -1114,11 +1180,6 @@ func (c *Client) handleTask(ctx context.Context, assign protocol.TaskAssignPaylo
 		SigB:       res.SigB,
 	}
 	c.enqueuePendingReceipt(payload)
-	rcptMsg, _ := protocol.MarshalEnvelope("receipt_submit", payload)
-	select {
-	case sendCh <- rcptMsg:
-	case <-ctx.Done():
-	}
 }
 
 func (c *Client) handleRemoteUpgrade(ctx context.Context, sendCh chan<- []byte, req protocol.UpgradePushPayload) {

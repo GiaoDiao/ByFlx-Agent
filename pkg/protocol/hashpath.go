@@ -20,7 +20,7 @@ const (
 	HashPathDataDomain  = "BT-DATA-v1"
 	HashPathProbeDomain = "BT-PROBE-v1"
 	ProbeRespDomain     = "BT-PROBE-RESP-v1"
-	CoordKeyRotDomain   = "BT-COORD-ROTATE-v1"
+
 	UpgradeProtocolName = "bytetide-data/1"
 )
 
@@ -80,21 +80,6 @@ func VerifyProbeResponse(pub ed25519.PublicKey, nodeID, nonce string, tsUnix int
 		return false
 	}
 	return ed25519.Verify(pub, probeRespPayload(nodeID, nonce, tsUnix), sig)
-}
-
-// SignCoordKeyRotation signs a new Coordinator Ed25519 public key with the old Coordinator private key (§4.7.6).
-func SignCoordKeyRotation(oldPriv ed25519.PrivateKey, newPub ed25519.PublicKey) []byte {
-	msg := append([]byte(CoordKeyRotDomain), newPub...)
-	return ed25519.Sign(oldPriv, msg)
-}
-
-// VerifyCoordKeyRotation verifies a Coordinator key rotation announcement (§4.7.6).
-func VerifyCoordKeyRotation(oldPub, newPub ed25519.PublicKey, sig []byte) bool {
-	if len(oldPub) != ed25519.PublicKeySize || len(newPub) != ed25519.PublicKeySize || len(sig) != ed25519.SignatureSize {
-		return false
-	}
-	msg := append([]byte(CoordKeyRotDomain), newPub...)
-	return ed25519.Verify(oldPub, msg, sig)
 }
 
 // EncodeTaskTokenBase64URL encodes a signed TaskToken as base64url JSON for the X-BT-Token HTTP header (§4.4).
