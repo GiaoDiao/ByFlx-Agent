@@ -770,7 +770,7 @@ install_manager() (
   {
     printf '#!/usr/bin/env bash\nset -euo pipefail\n'
     local name
-    for name in INSTALL_ROOT INSTALL_DIR MANAGER_PATH BIN_PATH SYMLINK_PATH SERVICE_NAME UNIT_PATH CONFIG_DIR LEGACY_CONFIG_DIR LEGACY_DATA_DIR SERVICE_USER DOCKER_DIR; do
+    for name in INSTALL_ROOT INSTALL_DIR MANAGER_PATH BIN_PATH SYMLINK_PATH SERVICE_NAME UNIT_PATH CONFIG_DIR LEGACY_CONFIG_DIR LEGACY_DATA_DIR SERVICE_USER DOCKER_DIR REPO; do
       printf '%s=%q\n' "$name" "${!name}"
     done
     # Read DATA_DIR from the installed service configuration on uninstall.
@@ -787,7 +787,7 @@ Usage: ./agent <command>
   status           Show service status
   logs [--follow]  Show recent service logs, optionally follow them
   version          Show the installed Agent version
-  upgrade          Pull and apply the configured image (Docker installs)
+  upgrade          Download and apply the latest signed Agent release
   uninstall | delete
                    Remove the service and binary, keeping config and node data
   purge            Remove the Agent, its config and node data
@@ -804,6 +804,7 @@ as_root() {
 }
 
 command_name="${1:-help}"
+REPO="${REPO:-GiaoDiao/ByFlx-Agent}"
 if [ "$command_name" != "logs" ] && [ "$#" -gt 1 ]; then
   err "Unexpected arguments. Run ./agent help."
 fi
@@ -889,6 +890,31 @@ case "$command_name" in
       exec systemctl --no-pager status "$SERVICE_NAME.service"
     fi
     as_root systemctl "$command_name" "$SERVICE_NAME.service"
+    ;;
+  upgrade)
+    resolve_install_layout
+    [ -x "$BIN_PATH" ] || err "Agent binary not found at $BIN_PATH."
+    restart_manager=""
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$SERVICE_NAME.service"; then
+      restart_manager="systemd"
+    elif [ -f /Library/LaunchDaemons/com.byflx.agent.plist ] && command -v launchctl >/dev/null 2>&1; then
+      restart_manager="launchd"
+    elif [ -f /etc/init.d/byflx-agent ] && command -v rc-service >/dev/null 2>&1; then
+      restart_manager="openrc"
+    fi
+    if [ "$(id -u)" -eq 0 ]; then
+      "$BIN_PATH" -upgrade -data-dir "$DATA_DIR" -github-repo "$REPO"
+    else
+      sudo -- "$BIN_PATH" -upgrade -data-dir "$DATA_DIR" -github-repo "$REPO"
+    fi
+    case "$restart_manager" in
+      systemd)
+        if [ "$(id -u)" -eq 0 ]; then systemctl restart "$SERVICE_NAME.service"; else sudo -- systemctl restart "$SERVICE_NAME.service"; fi ;;
+      launchd)
+        if [ "$(id -u)" -eq 0 ]; then launchctl kickstart -k system/com.byflx.agent; else sudo -- launchctl kickstart -k system/com.byflx.agent; fi ;;
+      openrc)
+        if [ "$(id -u)" -eq 0 ]; then rc-service byflx-agent restart; else sudo -- rc-service byflx-agent restart; fi ;;
+    esac
     ;;
   logs)
     command -v journalctl >/dev/null 2>&1 || err "This command requires journalctl."

@@ -540,8 +540,20 @@ function Join-ByteArrays([byte[]]$First, [byte[]]$Second) {
   & $Extracted.FullName -version | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "Downloaded binary failed -version self-check." }
 
+  $WasTaskRunning = $false
+  $ExistingTaskBeforeUpgrade = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+  if ($ExistingTaskBeforeUpgrade -and $ExistingTaskBeforeUpgrade.State -eq "Running") {
+    $WasTaskRunning = $true
+  }
   Stop-ByFlxAgent
-  Copy-Item -Force $Extracted.FullName $BinPath
+  try {
+    Copy-Item -Force $Extracted.FullName $BinPath
+  } catch {
+    if ($WasTaskRunning -and (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue)) {
+      Start-ScheduledTask -TaskName $TaskName
+    }
+    throw
+  }
   Write-Info "Installed binary -> $BinPath"
 } finally {
   Remove-Item -Recurse -Force $TmpDir -ErrorAction SilentlyContinue

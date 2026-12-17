@@ -1,6 +1,6 @@
 services:
   byflx-agent:
-    image: ${BYFLX_AGENT_IMAGE:-ghcr.io/giaodiao/byflx-agent:v1.8.3}
+    image: ${BYFLX_AGENT_IMAGE:-ghcr.io/giaodiao/byflx-agent:latest}
     restart: unless-stopped
     environment:
       SERVER_URL: ${SERVER_URL:-wss://edge.byflx.com/ws/agent}

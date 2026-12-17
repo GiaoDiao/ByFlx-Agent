@@ -373,16 +373,16 @@ jobs:
             installer=\$(mktemp) || exit 1
             trap 'rm -f -- "\$installer"' EXIT
             curl -fsSL --proto '=https' --proto-redir '=https' -o "\$installer" \\
-              'https://github.com/${GITHUB_REPO}/releases/download/${VERSION}/install-agent.sh' &&
+              'https://github.com/${GITHUB_REPO}/releases/latest/download/install-agent.sh' &&
               "\$@" "\$installer" --server 'wss://edge.byflx.com/ws/agent' \\
-                --version '${VERSION}' --ticket '<ONE_TIME_TICKET_FROM_CONSOLE>'
+                --ticket '<ONE_TIME_TICKET_FROM_CONSOLE>'
           )
           \`\`\`
 
           ### Windows PowerShell（管理员运行 / Run as Administrator）
           \`\`\`powershell
-          irm https://github.com/${GITHUB_REPO}/releases/download/${VERSION}/install-agent.ps1 -OutFile install-agent.ps1
-          .\install-agent.ps1 -Server "wss://edge.byflx.com/ws/agent" -Version "${VERSION}" -Ticket "<ONE_TIME_TICKET_FROM_CONSOLE>"
+          irm https://github.com/${GITHUB_REPO}/releases/latest/download/install-agent.ps1 -OutFile install-agent.ps1
+          .\install-agent.ps1 -Server "wss://edge.byflx.com/ws/agent" -Ticket "<ONE_TIME_TICKET_FROM_CONSOLE>"
           \`\`\`
 
           ### Docker
