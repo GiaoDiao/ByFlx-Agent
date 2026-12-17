@@ -43,7 +43,6 @@ Invoke-WebRequest -UseBasicParsing https://github.com/GiaoDiao/ByFlx-Agent/relea
 
 ```bash
 docker pull ghcr.io/giaodiao/byflx-agent:latest
-docker pull ghcr.io/giaodiao/byflx-agent:latest
 ```
 
 在运行 Linux 容器的 Docker 主机执行以下命令。先将控制台生成的一次性票据写入 Docker 数据卷，再启动容器。Windows PowerShell 可将命令合并为一行，去掉每行末尾的反斜杠。
