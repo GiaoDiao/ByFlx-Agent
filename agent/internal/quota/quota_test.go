@@ -68,6 +68,41 @@ func TestQuotaReservationBootIDRecoveryAndCorruptFailSafe(t *testing.T) {
 	}
 }
 
+func TestManagedLimitsReplaceBudgetAndShareBandwidth(t *testing.T) {
+	g := NewGuardWithOptions(t.TempDir(), protocol.LocalLimits{LimitDailyBytes: 100}, Options{OverheadFactor: 1})
+	if err := g.ReserveTask("first", 90); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.SettleTask("first", 90); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.SettleTask("first", 90); err != nil {
+		t.Fatal(err)
+	}
+	next := protocol.LocalLimits{LimitDailyBytes: 500, LimitMonthlyBytes: 1000, BandwidthThresholdMbps: 50}
+	if err := g.ApplyRemote(next); err != nil {
+		t.Fatal(err)
+	}
+	if g.sendLimiter == nil || g.sendLimiter != g.recvLimiter || g.sendLimiter.Limit() != 6250000 {
+		t.Fatal("node must share 50 Mbps across both directions")
+	}
+	used, _, remaining, _, _ := g.Snapshot()
+	if used != 90 || remaining != 410 {
+		t.Fatalf("used=%d remaining=%d", used, remaining)
+	}
+	next.LimitMonthlyBytes = 80
+	if err := g.ApplyRemote(next); err != nil {
+		t.Fatal(err)
+	}
+	if g.AllowTask(1) {
+		t.Fatal("monthly cap ignored")
+	}
+	next.LimitMonthlyBytes = 1200
+	if err := g.ApplyRemote(next); err != nil || !g.AllowTask(400) {
+		t.Fatalf("failed to resume after raise: %v", err)
+	}
+}
+
 func TestQuotaOverheadFactorDefaultAndConfigurable(t *testing.T) {
 	dir := t.TempDir()
 	g := NewGuard(dir, protocol.LocalLimits{

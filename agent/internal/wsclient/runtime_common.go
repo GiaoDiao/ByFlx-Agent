@@ -21,6 +21,7 @@ type StatusSnapshot struct {
 	Version       string    `json:"version"`
 	Online        bool      `json:"online"`
 	State         string    `json:"state,omitempty"` // "connected" | "disconnected"
+	RejectionCode string    `json:"rejection_code,omitempty"`
 	Reachability  string    `json:"reachability"`
 	ListenPort    int       `json:"listen_port"`
 	AdvertisePort int       `json:"advertise_port"`
@@ -69,6 +70,9 @@ func CheckHealth(dataDir string) error {
 		return fmt.Errorf("parse status.json: %w", err)
 	}
 	if !st.Online {
+		if st.State == "rejected" {
+			return fmt.Errorf("agent access rejected (%s); check account or reinstall with a new ticket", st.RejectionCode)
+		}
 		return errors.New("agent status reports offline")
 	}
 	if time.Since(st.UpdatedAt) > 90*time.Second {

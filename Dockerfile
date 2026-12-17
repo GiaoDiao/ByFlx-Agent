@@ -10,7 +10,7 @@ COPY agent ./agent
 ARG TARGETOS
 ARG TARGETARCH
 ARG TARGETVARIANT
-ARG VERSION=dev
+ARG VERSION=v1.8.3
 ARG GIT_COMMIT=docker
 ARG GITHUB_REPO=GiaoDiao/ByFlx-Agent
 ENV CGO_ENABLED=0
@@ -26,7 +26,6 @@ COPY --from=builder /out/byflx-agent /byflx-agent
 COPY --from=builder --chown=10001:10001 /out/data /data
 USER 10001:10001
 VOLUME ["/data"]
-EXPOSE 49152/tcp
-ENV SERVER_URL=wss://edge.byflx.com/ws/agent DATA_DIR=/data ZONEINFO=/zoneinfo.zip INSTALL_MODE=docker ALLOW_REMOTE_UPGRADE=false LISTEN_PORT=49152 GOMEMLIMIT=140MiB
+ENV SERVER_URL=wss://edge.byflx.com/ws/agent DATA_DIR=/data ZONEINFO=/zoneinfo.zip INSTALL_MODE=docker ALLOW_REMOTE_UPGRADE=false GOMEMLIMIT=140MiB
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 CMD ["/byflx-agent", "-healthcheck"]
 ENTRYPOINT ["/byflx-agent"]

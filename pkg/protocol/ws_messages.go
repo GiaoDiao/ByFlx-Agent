@@ -8,7 +8,7 @@ type Envelope struct {
 	Payload json.RawMessage `json:"payload"`
 }
 
-// LocalLimits reports the Agent's local hard protection limits.
+// LocalLimits is a complete server-authorized snapshot enforced on the Agent.
 type LocalLimits struct {
 	QuotaTimezone          string `json:"quota_timezone,omitempty"`
 	MinTaskIntervalSec     int    `json:"min_task_interval_sec"`
@@ -17,9 +17,6 @@ type LocalLimits struct {
 	LimitMonthlyBytes      uint64 `json:"limit_monthly_bytes"`
 	MonthlyResetDay        int    `json:"monthly_reset_day"`
 	BandwidthThresholdMbps int    `json:"bandwidth_threshold_mbps"`
-	// ExplicitOverride is an internal server-side signal (never serialized on the wire)
-	// indicating that startup/install parameters explicitly override account FleetPolicy.
-	ExplicitOverride bool `json:"-"`
 }
 
 const (
@@ -52,39 +49,34 @@ type AgentRuntimeSecurity struct {
 }
 
 type AuthPayload struct {
-	KeyChallenge        bool        `json:"key_challenge,omitempty"`
-	FluxToken           string      `json:"flux_token"` // required registered 32-char Access Key for new or detached nodes (empty/unknown keys are rejected)
-	PublicKey           string      `json:"public_key"` // hex 32B Ed25519 pubkey
-	ListenPort          int         `json:"listen_port"`
-	AdvertisePort       int         `json:"advertise_port,omitempty"` // public port if different from listen_port (Docker/NAT forward)
-	ListenHost          string      `json:"listen_host,omitempty"`    // optional local override for dev testing
-	AdvertiseHost       string      `json:"advertise_host,omitempty"` // optional public host override
-	IPStack             string      `json:"ip_stack"`                 // "v4" | "v6" | "dual"
-	Version             string      `json:"version"`
-	OS                  string      `json:"os,omitempty"`
-	Arch                string      `json:"arch,omitempty"`
-	InstallMode         string      `json:"install_mode,omitempty"` // "script" | "docker" | "manual"
-	RunAsRoot           bool        `json:"run_as_root,omitempty"`
-	Capabilities        []string    `json:"capabilities,omitempty"`    // ["duplex", "hash_path_v1", "signed_upgrade_v1"]
-	EndpointSecret      string      `json:"endpoint_secret,omitempty"` // hex 32B secret (only on first connect / rotation; NEVER logged or returned)
-	SecretVersion       int         `json:"secret_version,omitempty"`
-	TLSSPKISHA256       string      `json:"tls_spki_sha256,omitempty"` // hex 32B SPKI SHA-256 of transport TLS cert
-	TLSBindingSig       string      `json:"tls_binding_sig,omitempty"` // hex 64B Ed25519 sig binding SPKI+NotAfter
-	TLSNotAfter         int64       `json:"tls_not_after,omitempty"`   // Unix seconds
-	TLSCertMode         string      `json:"tls_cert_mode,omitempty"`   // "self_signed" | "custom"
-	PaceMode            string      `json:"pace_mode,omitempty"`       // "even" | "burst"
-	AllowRemoteUpgrade  *bool       `json:"allow_remote_upgrade,omitempty"`
-	ClientTimeMs        int64       `json:"client_time_ms,omitempty"`
-	Timezone            string      `json:"timezone,omitempty"`
-	LocalLimits         LocalLimits `json:"local_limits"`
-	HasLocalLimits      bool        `json:"has_local_limits,omitempty"`
-	SyncLocalLimits     bool        `json:"sync_local_limits,omitempty"`
-	ExplicitLocalLimits bool        `json:"explicit_local_limits,omitempty"`
-	GeoHint             string      `json:"geo_hint,omitempty"` // dev-only hint when GeoLite2 mmdb is absent
+	KeyChallenge       bool     `json:"key_challenge,omitempty"`
+	FluxToken          string   `json:"flux_token,omitempty"` // one-use ticket on enrollment, omitted on reconnect
+	PublicKey          string   `json:"public_key"`           // hex 32B Ed25519 pubkey
+	ListenPort         int      `json:"listen_port"`
+	AdvertisePort      int      `json:"advertise_port,omitempty"` // public port if different from listen_port (Docker/NAT forward)
+	ListenHost         string   `json:"listen_host,omitempty"`    // optional local override for dev testing
+	AdvertiseHost      string   `json:"advertise_host,omitempty"` // optional public host override
+	IPStack            string   `json:"ip_stack"`                 // "v4" | "v6" | "dual"
+	Version            string   `json:"version"`
+	OS                 string   `json:"os,omitempty"`
+	Arch               string   `json:"arch,omitempty"`
+	InstallMode        string   `json:"install_mode,omitempty"` // "script" | "docker" | "manual"
+	RunAsRoot          bool     `json:"run_as_root,omitempty"`
+	Capabilities       []string `json:"capabilities,omitempty"`    // ["duplex", "hash_path_v1", "signed_upgrade_v1"]
+	EndpointSecret     string   `json:"endpoint_secret,omitempty"` // hex 32B secret (only on first connect / rotation; NEVER logged or returned)
+	SecretVersion      int      `json:"secret_version,omitempty"`
+	TLSSPKISHA256      string   `json:"tls_spki_sha256,omitempty"` // hex 32B SPKI SHA-256 of transport TLS cert
+	TLSBindingSig      string   `json:"tls_binding_sig,omitempty"` // hex 64B Ed25519 sig binding SPKI+NotAfter
+	TLSNotAfter        int64    `json:"tls_not_after,omitempty"`   // Unix seconds
+	TLSCertMode        string   `json:"tls_cert_mode,omitempty"`   // "self_signed" | "custom"
+	AllowRemoteUpgrade *bool    `json:"allow_remote_upgrade,omitempty"`
+	ClientTimeMs       int64    `json:"client_time_ms,omitempty"`
+	Timezone           string   `json:"timezone,omitempty"`
+	GeoHint            string   `json:"geo_hint,omitempty"` // dev-only hint when GeoLite2 mmdb is absent
 }
 
 type AuthAckPayload struct {
-	LimitsSynced           bool                  `json:"limits_synced,omitempty"`
+	ConfigVersion          int64                 `json:"config_version"`
 	NodeID                 string                `json:"node_id"`
 	AccountAlias           string                `json:"account_alias"`
 	CoordinatorPub         string                `json:"coordinator_pub"` // hex Ed25519 pubkey to verify TaskTokens
@@ -182,6 +174,7 @@ type ReceiptAckPayload struct {
 }
 
 type ConfigPushPayload struct {
+	ConfigVersion   int64                 `json:"config_version"`
 	ConfigID        uint64                `json:"config_id,omitempty"`
 	EffectiveLimits LocalLimits           `json:"effective_limits"`
 	ListenPort      *int                  `json:"listen_port,omitempty"`
@@ -191,8 +184,10 @@ type ConfigPushPayload struct {
 }
 
 type ConfigAckPayload struct {
-	ConfigID uint64 `json:"config_id"`
-	Error    string `json:"error,omitempty"`
+	ConfigVersion   int64       `json:"config_version"`
+	EffectiveLimits LocalLimits `json:"effective_limits"`
+	ConfigID        uint64      `json:"config_id"`
+	Error           string      `json:"error,omitempty"`
 }
 
 // SecretRotatePayload is sent by Agent -> Coordinator when rotating endpoint_secret (§4.2).

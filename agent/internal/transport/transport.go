@@ -62,6 +62,7 @@ type Engine struct {
 	quota      *quota.Guard
 	coordPub   ed25519.PublicKey
 	listenAddr string
+	bindHost   string
 
 	lnMu sync.Mutex
 	ln   net.Listener
@@ -88,10 +89,12 @@ type Engine struct {
 }
 
 func NewEngine(id *identity.Identity, q *quota.Guard, listenAddr string) *Engine {
+	bindHost, _, _ := net.SplitHostPort(listenAddr)
 	return &Engine{
 		id:         id,
 		quota:      q,
 		listenAddr: listenAddr,
+		bindHost:   bindHost,
 		secPolicy: protocol.AgentRuntimeSecurity{
 			StrictPeerIP:         false,
 			MaxInboundHandshakes: 32,
@@ -350,14 +353,8 @@ func (e *Engine) RebindListener(newPort int) (int, error) {
 		}
 		return 0, nil
 	}
-	e.lnMu.Lock()
-	curAddr := e.listenAddr
-	e.lnMu.Unlock()
-	bindHost := ""
-	if h, _, splitErr := net.SplitHostPort(curAddr); splitErr == nil && h != "" {
-		bindHost = h
-	}
-	newAddr := net.JoinHostPort(bindHost, strconv.Itoa(newPort))
+	// NAT mode clears listenAddr but must not widen a loopback-only binding on resume.
+	newAddr := net.JoinHostPort(e.bindHost, strconv.Itoa(newPort))
 	newLn, err := net.Listen("tcp", newAddr)
 	if err != nil {
 		return 0, err

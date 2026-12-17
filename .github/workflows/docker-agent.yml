@@ -64,9 +64,10 @@ jobs:
           docker run --rm byflx-agent:smoke -version
           docker volume create byflx-agent-smoke >/dev/null
           trap 'docker rm -f byflx-agent-smoke >/dev/null 2>&1 || true; docker volume rm byflx-agent-smoke >/dev/null' EXIT
+          printf 'bt1_%064d' 0 | docker run --rm -i -v byflx-agent-smoke:/data byflx-agent:smoke -prepare-ticket
           docker run -d --name byflx-agent-smoke --network none --read-only \
-            -v byflx-agent-smoke:/data -e BYFLX_KEY=byflxAAAAAAAAAAAAAAAAAAAAAAAAAAA \
-            byflx-agent:smoke -port 0
+            -v byflx-agent-smoke:/data \
+            byflx-agent:smoke -managed
           for i in {1..15}; do
             if docker cp byflx-agent-smoke:/data/fluxnet.key "$RUNNER_TEMP/byflx-agent-smoke.key" 2>/dev/null; then
               rm -f -- "$RUNNER_TEMP/byflx-agent-smoke.key"

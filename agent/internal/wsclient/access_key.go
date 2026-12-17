@@ -1,6 +1,7 @@
 package wsclient
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -19,12 +20,17 @@ const (
 // ErrAccessKeyRequired is returned when neither an explicit access key nor a
 // persisted local access.key file is available. Keyless auto-registration is
 // disabled; operators must register on the website first.
-var ErrAccessKeyRequired = errors.New("access key required: register at https://byflx.com to obtain your 32-character key and start the agent with -key or BYFLX_KEY (keyless auto-registration is disabled)")
+var ErrAccessKeyRequired = errors.New("installation ticket required: copy a new installation command from https://byflx.com/console")
 
 // ValidateAccessKeyFormat performs basic client-side syntax checks (32 ASCII
 // alphanumeric characters) without embedding server-side key signature rules in
 // the distributed Agent binary.
 func ValidateAccessKeyFormat(key string) error {
+	if strings.HasPrefix(key, "bt1_") && len(key) == 68 {
+		if _, err := hex.DecodeString(key[4:]); err == nil {
+			return nil
+		}
+	}
 	if len(key) != accessKeyLength {
 		return protocol.ErrInvalidAccessKey
 	}

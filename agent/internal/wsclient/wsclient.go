@@ -3,7 +3,6 @@ package wsclient
 import (
 	"context"
 	"crypto/ed25519"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -30,10 +29,7 @@ import (
 )
 
 const (
-	pendingReceiptsFilename    = "pending_receipts.json"
-	localLimitsHashFilename    = ".local_limits.sha256"
-	localLimitsPendingFilename = ".local_limits.pending"
-	localLimitsHashVersion     = "v2:"
+	pendingReceiptsFilename = "pending_receipts.json"
 
 	defaultReconnectBaseDelay = 1 * time.Second
 	defaultReconnectMaxDelay  = 30 * time.Second
@@ -47,27 +43,24 @@ const (
 )
 
 type Config struct {
-	ServerURL             string
-	FluxToken             string
-	DataDir               string
-	ListenPort            int
-	AdvertisePort         int
-	ListenHost            string
-	AdvertiseHost         string
-	IPStack               string
-	Version               string
-	InstallMode           string
-	RunAsRoot             bool
-	PaceMode              string
-	Timezone              string
-	GeoHint               string
-	GitHubRepo            string
-	CoordProbeIPs         []string
-	AllowRemoteUpgrade    bool
-	DevMode               bool
-	LocalLimits           protocol.LocalLimits
-	ExplicitLocalLimits   bool
-	ExplicitQuotaTimezone bool
+	ServerURL          string
+	FluxToken          string
+	DataDir            string
+	ListenPort         int
+	AdvertisePort      int
+	ListenHost         string
+	AdvertiseHost      string
+	IPStack            string
+	Version            string
+	InstallMode        string
+	RunAsRoot          bool
+	Timezone           string
+	GeoHint            string
+	GitHubRepo         string
+	CoordProbeIPs      []string
+	AllowRemoteUpgrade bool
+	DevMode            bool
+	LocalLimits        protocol.LocalLimits
 
 	// Optional WS keepalive tuning (zero values use hardened defaults: Ping 25s, Pong timeout 10s, Read timeout 60s).
 	PingInterval     time.Duration
@@ -85,22 +78,25 @@ type Client struct {
 	recvBusy  atomic.Bool
 	upgrading atomic.Bool
 
-	stateMu          sync.RWMutex
-	listenPort       int
-	advertisePort    int
-	reachability     string
-	lastProbeOK      bool
-	probeError       string
-	portError        string
-	clockSkewSec     int64
-	secPolicy        protocol.AgentRuntimeSecurity
-	localConfigHash  string
-	syncedConfigHash string
+	stateMu         sync.RWMutex
+	listenPort      int
+	advertisePort   int
+	reachability    string
+	lastProbeOK     bool
+	probeError      string
+	portError       string
+	clockSkewSec    int64
+	secPolicy       protocol.AgentRuntimeSecurity
+	bound           atomic.Bool
+	receiptsBlocked atomic.Bool
+	receiptsDamaged bool
 
 	receiptMu       sync.Mutex
 	pendingReceipts map[string]protocol.ReceiptSubmitPayload
 	receiptWake     chan struct{}
 	heartbeatMu     sync.Mutex
+	statusMu        sync.Mutex
+	rejectionCode   string
 }
 
 func NewClient(cfg Config, id *identity.Identity, q *quota.Guard, tr *transport.Engine) *Client {
@@ -119,21 +115,14 @@ func NewClient(cfg Config, id *identity.Identity, q *quota.Guard, tr *transport.
 	if cfg.Timezone == "" || cfg.Timezone == "Local" {
 		cfg.Timezone = DetectIANATimezone()
 	}
-	switch strings.ToLower(strings.TrimSpace(cfg.PaceMode)) {
-	case "even":
-		cfg.PaceMode = "even"
-	default:
-		cfg.PaceMode = "burst"
-	}
 	c := &Client{
-		cfg:             cfg,
-		id:              id,
-		quota:           q,
-		transport:       tr,
-		listenPort:      cfg.ListenPort,
-		advertisePort:   cfg.AdvertisePort,
-		reachability:    "nat",
-		localConfigHash: computeLocalConfigHash(cfg),
+		cfg:           cfg,
+		id:            id,
+		quota:         q,
+		transport:     tr,
+		listenPort:    cfg.ListenPort,
+		advertisePort: cfg.AdvertisePort,
+		reachability:  "nat",
 		secPolicy: protocol.AgentRuntimeSecurity{
 			StrictPeerIP:         false,
 			MaxInboundHandshakes: 32,
@@ -149,113 +138,8 @@ func NewClient(cfg Config, id *identity.Identity, q *quota.Guard, tr *transport.
 		tr.SetDevMode(cfg.DevMode)
 	}
 	c.loadPendingReceipts()
-	c.loadSyncedConfigHash()
-	if id != nil && id.NewlyCreated && c.shouldSyncLocalLimits() {
-		c.preservePendingLimitsSync()
-	}
+	c.bound.Store(id != nil && !id.NewlyCreated)
 	return c
-}
-
-type localConfigFingerprint struct {
-	PaceMode               string `json:"pace_mode"`
-	QuotaTimezone          string `json:"quota_timezone"`
-	MinTaskIntervalSec     int    `json:"min_task_interval_sec"`
-	LimitPerTaskBytes      uint64 `json:"limit_per_task_bytes"`
-	LimitDailyBytes        uint64 `json:"limit_daily_bytes"`
-	LimitMonthlyBytes      uint64 `json:"limit_monthly_bytes"`
-	MonthlyResetDay        int    `json:"monthly_reset_day"`
-	BandwidthThresholdMbps int    `json:"bandwidth_threshold_mbps"`
-}
-
-func computeLocalConfigHash(cfg Config) string {
-	fp := localConfigFingerprint{
-
-		PaceMode:               cfg.PaceMode,
-		MinTaskIntervalSec:     cfg.LocalLimits.MinTaskIntervalSec,
-		LimitPerTaskBytes:      cfg.LocalLimits.LimitPerTaskBytes,
-		LimitDailyBytes:        cfg.LocalLimits.LimitDailyBytes,
-		LimitMonthlyBytes:      cfg.LocalLimits.LimitMonthlyBytes,
-		MonthlyResetDay:        cfg.LocalLimits.MonthlyResetDay,
-		BandwidthThresholdMbps: cfg.LocalLimits.BandwidthThresholdMbps,
-	}
-	if cfg.ExplicitQuotaTimezone {
-		fp.QuotaTimezone = strings.TrimSpace(cfg.LocalLimits.QuotaTimezone)
-	}
-	raw, _ := json.Marshal(fp)
-	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:])
-}
-
-func (c *Client) localConfigHashPath() string {
-	return filepath.Join(c.cfg.DataDir, localLimitsHashFilename)
-}
-
-func (c *Client) loadSyncedConfigHash() {
-	if c.cfg.DataDir == "" {
-		return
-	}
-	raw, err := os.ReadFile(c.localConfigHashPath())
-	if errors.Is(err, os.ErrNotExist) && !c.cfg.ExplicitLocalLimits &&
-		(c.id == nil || !c.id.NewlyCreated) {
-		_, identityErr := os.Stat(filepath.Join(c.cfg.DataDir, "fluxnet.key"))
-		_, pendingErr := os.Stat(filepath.Join(c.cfg.DataDir, localLimitsPendingFilename))
-		if identityErr == nil && errors.Is(pendingErr, os.ErrNotExist) {
-			c.markLocalLimitsSynced()
-		}
-	}
-	if err != nil {
-		return
-	}
-	c.stateMu.Lock()
-	persisted := strings.TrimSpace(string(raw))
-	c.syncedConfigHash = strings.TrimPrefix(persisted, localLimitsHashVersion)
-	c.stateMu.Unlock()
-	// Older hashes included ports and the detected time zone. Only explicitly
-	// configured limits should be sent after migrating that legacy fingerprint.
-	if !strings.HasPrefix(persisted, localLimitsHashVersion) && !c.cfg.ExplicitLocalLimits {
-		c.markLocalLimitsSynced()
-	}
-}
-
-func (c *Client) shouldSyncLocalLimits() bool {
-	c.stateMu.RLock()
-	synced := c.syncedConfigHash
-	c.stateMu.RUnlock()
-	return synced != c.localConfigHash
-}
-
-func (c *Client) markLocalLimitsSynced() {
-	c.stateMu.Lock()
-	c.syncedConfigHash = c.localConfigHash
-	c.stateMu.Unlock()
-	if c.cfg.DataDir == "" {
-		return
-	}
-	_ = os.MkdirAll(c.cfg.DataDir, 0o700)
-	tmp, err := os.CreateTemp(c.cfg.DataDir, ".local-limits-hash-*")
-	if err != nil {
-		return
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	_ = tmp.Chmod(0o600)
-	if _, err := tmp.WriteString(localLimitsHashVersion + c.localConfigHash + "\n"); err == nil {
-		err = tmp.Sync()
-	}
-	if errors.Join(err, tmp.Close()) == nil {
-		if os.Rename(tmpName, c.localConfigHashPath()) == nil {
-			_ = os.Remove(filepath.Join(c.cfg.DataDir, localLimitsPendingFilename))
-		}
-	}
-}
-
-func (c *Client) preservePendingLimitsSync() {
-	if c.cfg.DataDir == "" {
-		return
-	}
-	if err := os.WriteFile(filepath.Join(c.cfg.DataDir, localLimitsPendingFilename), nil, 0o600); err != nil {
-		log.Printf("[agent] preserve pending limits sync: %v", err)
-	}
 }
 
 func (c *Client) pendingReceiptsPath() string {
@@ -267,46 +151,62 @@ func (c *Client) loadPendingReceipts() {
 		return
 	}
 	raw, err := os.ReadFile(c.pendingReceiptsPath())
-	if err != nil {
+	if errors.Is(err, os.ErrNotExist) {
 		return
 	}
 	var list []protocol.ReceiptSubmitPayload
-	if json.Unmarshal(raw, &list) == nil {
-		c.receiptMu.Lock()
-		for _, r := range list {
-			if r.TaskID != "" {
-				c.pendingReceipts[r.TaskID] = r
-			}
-		}
-		c.receiptMu.Unlock()
+	if err != nil || json.Unmarshal(raw, &list) != nil || list == nil {
+		c.receiptsDamaged = true
+		c.receiptsBlocked.Store(true)
+		log.Print("[agent] pending receipt queue unreadable; refusing new transfers")
+		return
 	}
+	for _, r := range list {
+		if r.TaskID == "" || c.pendingReceipts[r.TaskID].TaskID != "" {
+			c.receiptsDamaged = true
+			c.receiptsBlocked.Store(true)
+			return
+		}
+		c.pendingReceipts[r.TaskID] = r
+	}
+	c.receiptsBlocked.Store(len(c.pendingReceipts) >= 256)
 }
 
 func (c *Client) persistPendingReceiptsLocked() {
-	if c.cfg.DataDir == "" {
+	if c.cfg.DataDir == "" || c.receiptsDamaged {
 		return
 	}
+	err := c.saveQueueLocked()
+	if err != nil && !c.receiptsBlocked.Load() {
+		log.Printf("[agent] cannot persist receipts; suspending transfers: %v", err)
+	}
+	c.receiptsBlocked.Store(err != nil || len(c.pendingReceipts) >= 256)
+}
+
+func (c *Client) saveQueueLocked() error {
 	list := make([]protocol.ReceiptSubmitPayload, 0, len(c.pendingReceipts))
 	for _, r := range c.pendingReceipts {
 		list = append(list, r)
 	}
 	raw, err := json.Marshal(list)
 	if err != nil {
-		return
+		return err
 	}
-	_ = os.MkdirAll(c.cfg.DataDir, 0o700)
+	if err = os.MkdirAll(c.cfg.DataDir, 0700); err != nil {
+		return err
+	}
 	tmp, err := os.CreateTemp(c.cfg.DataDir, ".pending-receipts-*")
 	if err != nil {
-		return
+		return err
 	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if _, err := tmp.Write(raw); err == nil {
+	defer os.Remove(tmp.Name())
+	if _, err = tmp.Write(raw); err == nil {
 		err = tmp.Sync()
 	}
-	if errors.Join(err, tmp.Close()) == nil {
-		_ = os.Rename(tmpName, c.pendingReceiptsPath())
+	if err = errors.Join(err, tmp.Close()); err != nil {
+		return err
 	}
+	return os.Rename(tmp.Name(), c.pendingReceiptsPath())
 }
 
 func (c *Client) enqueuePendingReceipt(payload protocol.ReceiptSubmitPayload) {
@@ -340,6 +240,9 @@ func (c *Client) retryPendingReceipts(ctx context.Context, sendCh chan<- []byte)
 	for {
 		now := time.Now()
 		c.receiptMu.Lock()
+		if c.receiptsBlocked.Load() && len(c.pendingReceipts) < 256 {
+			c.persistPendingReceiptsLocked()
+		}
 		for id := range attempts {
 			if _, ok := c.pendingReceipts[id]; !ok {
 				delete(attempts, id)
@@ -384,10 +287,15 @@ func (c *Client) queueHeartbeat(sendCh chan<- []byte) {
 }
 
 func (c *Client) writeStatus(online bool) {
+	c.statusMu.Lock()
+	defer c.statusMu.Unlock()
 	now := time.Now().UTC()
 	state := "disconnected"
 	var lastSeen time.Time
-	if online {
+	if c.rejectionCode != "" {
+		state = "rejected"
+		online = false
+	} else if online {
 		state = "connected"
 		lastSeen = now
 	}
@@ -397,6 +305,7 @@ func (c *Client) writeStatus(online bool) {
 		Version:       c.cfg.Version,
 		Online:        online,
 		State:         state,
+		RejectionCode: c.rejectionCode,
 		Reachability:  c.reachability,
 		ListenPort:    c.listenPort,
 		AdvertisePort: c.advertisePort,
@@ -430,19 +339,41 @@ func calcReconnectBackoff(attempt int, base, maxCap, minFloor time.Duration, ran
 	return jittered
 }
 
-// Run maintains the WSS control connection with Full Jitter exponential backoff, halting permanently on 403/401/pin-mismatch.
+// Rejection is terminal for this run. Never persist a server-supplied message or ticket.
+type Rejection struct {
+	Code    string
+	message string
+}
+
+func (e *Rejection) Error() string { return e.Code + ": " + e.message }
+
+func (c *Client) reject(code, message string) error {
+	switch code {
+	case "401_INVALID_KEY", "401_KEY_REQUIRED", "401_INVALID_PROOF", "401_KEY_PROOF_REQUIRED",
+		"403_DETACHED", "403_BANNED", "403_REGION_BLOCKED", "REGION_BLOCKED", "HTTP_401", "HTTP_403":
+	default:
+		code = "ACCESS_REJECTED"
+	}
+	c.statusMu.Lock()
+	c.rejectionCode = code
+	c.statusMu.Unlock()
+	return &Rejection{Code: code, message: message}
+}
+
+// Run retries transient network failures, but not explicit access denials.
 func (c *Client) Run(ctx context.Context) error {
 	if err := ValidateControlServerURL(c.cfg.ServerURL, c.cfg.DevMode); err != nil {
 		return err
 	}
 	token := strings.TrimSpace(c.cfg.FluxToken)
-	if token == "" {
+	if token == "" && !c.bound.Load() {
 		return ErrAccessKeyRequired
 	}
-	if err := ValidateAccessKeyFormat(token); err != nil {
+	if err := ValidateAccessKeyFormat(token); token != "" && err != nil {
 		return err
 	}
 	c.cfg.FluxToken = token
+	c.writeStatus(false)
 	attempt := 0
 	for {
 		if ctx.Err() != nil {
@@ -499,10 +430,10 @@ func (c *Client) runOnce(ctx context.Context) (fatal bool, err error) {
 
 func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable bool, err error) {
 	token := strings.TrimSpace(c.cfg.FluxToken)
-	if token == "" {
+	if token == "" && !c.bound.Load() {
 		return true, false, ErrAccessKeyRequired
 	}
-	if err := ValidateAccessKeyFormat(token); err != nil {
+	if err := ValidateAccessKeyFormat(token); token != "" && err != nil {
 		return true, false, err
 	}
 	c.cfg.FluxToken = token
@@ -519,6 +450,9 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 	conn, resp, err := websocket.Dial(dialCtx, c.cfg.ServerURL, nil)
 	cancel()
 	if err != nil {
+		if resp != nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
+			return true, false, c.reject(fmt.Sprintf("HTTP_%d", resp.StatusCode), "control connection denied")
+		}
 		if resp != nil && resp.StatusCode == http.StatusServiceUnavailable {
 			return false, false, &maintenanceRetryError{delay: maintenanceRetryDelay(resp.Header.Get("Retry-After"), time.Now()), cause: err}
 		}
@@ -570,40 +504,32 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 	curAdv := c.advertisePort
 	c.stateMu.RUnlock()
 
-	syncLimits := c.shouldSyncLocalLimits()
-	if syncLimits {
-		c.preservePendingLimitsSync()
-	}
+	var appliedVersion int64
 	authRaw, _ := protocol.MarshalEnvelope("auth", protocol.AuthPayload{
-		FluxToken:           c.cfg.FluxToken,
-		KeyChallenge:        true,
-		PublicKey:           c.id.PubKeyHex,
-		ListenPort:          curListen,
-		AdvertisePort:       curAdv,
-		ListenHost:          c.cfg.ListenHost,
-		AdvertiseHost:       c.cfg.AdvertiseHost,
-		IPStack:             c.cfg.IPStack,
-		Version:             c.cfg.Version,
-		OS:                  runtime.GOOS,
-		Arch:                runtime.GOARCH,
-		InstallMode:         c.cfg.InstallMode,
-		RunAsRoot:           c.cfg.RunAsRoot,
-		Capabilities:        []string{protocol.CapDuplex, protocol.CapHashPathV1, protocol.CapSignedUpgradeV1, protocol.CapConfigAckV1, protocol.CapQuotaSnapshot, protocol.CapTaskReady},
-		EndpointSecret:      hex.EncodeToString(secBytes),
-		SecretVersion:       secVer,
-		TLSSPKISHA256:       spkiHex,
-		TLSBindingSig:       bindSigHex,
-		TLSNotAfter:         tlsNotAfter,
-		TLSCertMode:         tlsMode,
-		PaceMode:            c.cfg.PaceMode,
-		AllowRemoteUpgrade:  &allowUp,
-		ClientTimeMs:        time.Now().UnixMilli(),
-		Timezone:            c.cfg.Timezone,
-		LocalLimits:         c.cfg.LocalLimits,
-		HasLocalLimits:      true,
-		SyncLocalLimits:     syncLimits,
-		ExplicitLocalLimits: c.cfg.ExplicitLocalLimits,
-		GeoHint:             c.cfg.GeoHint,
+		FluxToken:          c.cfg.FluxToken,
+		KeyChallenge:       true,
+		PublicKey:          c.id.PubKeyHex,
+		ListenPort:         curListen,
+		AdvertisePort:      curAdv,
+		ListenHost:         c.cfg.ListenHost,
+		AdvertiseHost:      c.cfg.AdvertiseHost,
+		IPStack:            c.cfg.IPStack,
+		Version:            c.cfg.Version,
+		OS:                 runtime.GOOS,
+		Arch:               runtime.GOARCH,
+		InstallMode:        c.cfg.InstallMode,
+		RunAsRoot:          c.cfg.RunAsRoot,
+		Capabilities:       []string{protocol.CapDuplex, protocol.CapHashPathV1, protocol.CapSignedUpgradeV1, protocol.CapConfigAckV1, protocol.CapQuotaSnapshot, protocol.CapTaskReady},
+		EndpointSecret:     hex.EncodeToString(secBytes),
+		SecretVersion:      secVer,
+		TLSSPKISHA256:      spkiHex,
+		TLSBindingSig:      bindSigHex,
+		TLSNotAfter:        tlsNotAfter,
+		TLSCertMode:        tlsMode,
+		AllowRemoteUpgrade: &allowUp,
+		ClientTimeMs:       time.Now().UnixMilli(),
+		Timezone:           c.cfg.Timezone,
+		GeoHint:            c.cfg.GeoHint,
 	})
 	wctx, wcan := context.WithTimeout(sessCtx, 5*time.Second)
 	if err := conn.Write(wctx, websocket.MessageText, authRaw); err != nil {
@@ -665,6 +591,9 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 				pingErr := conn.Ping(pCtx)
 				pCancel()
 				if pingErr != nil {
+					if sessCtx.Err() != nil {
+						return
+					}
 					e := fmt.Errorf("ws ping/pong timeout: %w", pingErr)
 					keepaliveErr.Store(&e)
 					sessCancel()
@@ -733,6 +662,9 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 	for {
 		_, data, err := conn.Read(sessCtx)
 		if err != nil {
+			if ctx.Err() != nil {
+				return false, isStable(), ctx.Err()
+			}
 			if ke := keepaliveErr.Load(); ke != nil {
 				return false, isStable(), *ke
 			}
@@ -783,10 +715,17 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 					return false, false, errors.New("invalid Coordinator task signing public key")
 				}
 				c.transport.SetCoordinatorPubKey(pub)
-				c.quota.ApplyRemote(ack.EffectiveLimits)
-				if syncLimits && ack.LimitsSynced {
-					c.markLocalLimitsSynced()
+				c.bound.Store(true)
+				if strings.HasPrefix(c.cfg.FluxToken, "bt1_") {
+					c.cfg.FluxToken = ""
+					if c.cfg.DataDir != "" {
+						_ = os.Remove(filepath.Join(c.cfg.DataDir, "install.ticket"))
+					}
 				}
+				if err := c.quota.ApplyRemote(ack.EffectiveLimits); err != nil {
+					return false, false, err
+				}
+				appliedVersion = ack.ConfigVersion
 				if len(ack.CoordinatorProbeIPs) > 0 {
 					c.transport.SetCoordinatorIPs(ack.CoordinatorProbeIPs...)
 				}
@@ -843,7 +782,20 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 		case "config_push":
 			var cfgPush protocol.ConfigPushPayload
 			if err := json.Unmarshal(env.Payload, &cfgPush); err == nil {
-				c.quota.ApplyRemote(cfgPush.EffectiveLimits)
+				if cfgPush.ConfigVersion < appliedVersion && cfgPush.ConfigID != 0 {
+					continue
+				}
+				if cfgPush.ConfigID != 0 {
+					if err := c.quota.ApplyRemote(cfgPush.EffectiveLimits); err != nil {
+						msg, _ := protocol.MarshalEnvelope("config_ack", protocol.ConfigAckPayload{ConfigID: cfgPush.ConfigID, ConfigVersion: cfgPush.ConfigVersion, Error: "quota_persist_failed"})
+						select {
+						case sendCh <- msg:
+						case <-sessCtx.Done():
+						}
+						continue
+					}
+					appliedVersion = cfgPush.ConfigVersion
+				}
 				if cfgPush.SecurityPolicy != nil {
 					c.transport.SetSecurityPolicy(*cfgPush.SecurityPolicy)
 					c.stateMu.Lock()
@@ -861,7 +813,7 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 					case <-sessCtx.Done():
 					}
 
-					msg, _ := protocol.MarshalEnvelope("config_ack", protocol.ConfigAckPayload{ConfigID: cfgPush.ConfigID, Error: portError})
+					msg, _ := protocol.MarshalEnvelope("config_ack", protocol.ConfigAckPayload{ConfigID: cfgPush.ConfigID, ConfigVersion: appliedVersion, EffectiveLimits: cfgPush.EffectiveLimits, Error: portError})
 					select {
 					case sendCh <- msg:
 					case <-sessCtx.Done():
@@ -903,17 +855,17 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 			} else {
 				log.Printf("[agent %s] KICKED (%s): %s — stopping auto-reconnect", c.id.NodeID[:8], kick.Code, kick.Reason)
 			}
-			return true, false, errors.New(kick.Code + ": " + kick.Reason)
+			return true, false, c.reject(kick.Code, kick.Reason)
 
 		case "error":
 			var rejected struct {
 				Code    string `json:"code"`
 				Message string `json:"message"`
 			}
-			if json.Unmarshal(env.Payload, &rejected) == nil && strings.HasPrefix(rejected.Code, "401_") {
+			if json.Unmarshal(env.Payload, &rejected) == nil && (strings.HasPrefix(rejected.Code, "401_") || strings.HasPrefix(rejected.Code, "403_")) {
 				log.Printf("[agent %s] authentication rejected (%s): %s — stopping auto-reconnect",
 					shortID(c.id.NodeID), rejected.Code, rejected.Message)
-				return true, false, errors.New(rejected.Code + ": " + rejected.Message)
+				return true, false, c.reject(rejected.Code, rejected.Message)
 			}
 			log.Printf("[agent %s] server error: %s", shortID(c.id.NodeID), string(env.Payload))
 
@@ -955,7 +907,7 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 				taskMu.Unlock()
 				continue
 			}
-			if !slot.CompareAndSwap(false, true) {
+			if !authenticated.Load() || c.receiptsBlocked.Load() || !slot.CompareAndSwap(false, true) {
 				taskMu.Unlock()
 				failMsg, _ := protocol.MarshalEnvelope("task_failed", protocol.TaskDiagnosticPayload{
 					TaskID: assign.Token.TaskID,
@@ -1079,6 +1031,7 @@ func (c *Client) heartbeatMessage() []byte {
 		RemMonthlyBytes:  remM,
 		UsedDailyBytes:   usedD,
 		UsedMonthlyBytes: usedM,
+		HostBusy:         c.receiptsBlocked.Load(),
 		Quota:            quota,
 	})
 	return hb

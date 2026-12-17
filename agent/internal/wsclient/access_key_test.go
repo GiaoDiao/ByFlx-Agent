@@ -186,6 +186,18 @@ func TestEmptyKeyAnd401ErrorsAreFatal(t *testing.T) {
 			}
 
 			runErr := client.Run(ctx)
+			var denial *Rejection
+			if !errors.As(runErr, &denial) || denial.Code != tc.code {
+				t.Fatalf("expected typed permanent rejection, got %v", runErr)
+			}
+			client.writeStatus(true) // A late ping from the previous session must not restore health.
+			if err := CheckHealth(dir); err == nil || !strings.Contains(err.Error(), tc.code) {
+				t.Fatalf("health must report rejection: %v", err)
+			}
+			raw, err := os.ReadFile(filepath.Join(dir, statusFilename))
+			if err != nil || strings.Contains(string(raw), tc.message) || strings.Contains(string(raw), testAccessKey) {
+				t.Fatal("status must include only a sanitized rejection code")
+			}
 			if runErr == nil || !strings.Contains(runErr.Error(), tc.code) || !strings.Contains(runErr.Error(), tc.message) {
 				t.Fatalf("expected Run to halt immediately with code %q and message %q, got %v", tc.code, tc.message, runErr)
 			}

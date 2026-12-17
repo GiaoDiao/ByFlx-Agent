@@ -1,14 +1,10 @@
 services:
   byflx-agent:
-    image: ${BYFLX_AGENT_IMAGE:-ghcr.io/giaodiao/byflx-agent:v1.8.1}
+    image: ${BYFLX_AGENT_IMAGE:-ghcr.io/giaodiao/byflx-agent:v1.8.3}
     restart: unless-stopped
-    env_file: ./agent.env
     environment:
-      LISTEN_PORT: "49152"
-      ADVERTISE_PORT: "${BYFLX_AGENT_PORT:-49152}"
+      SERVER_URL: ${SERVER_URL:-wss://edge.byflx.com/ws/agent}
       ALLOW_REMOTE_UPGRADE: "false"
-    ports:
-      - "${BYFLX_AGENT_PORT:-49152}:49152/tcp"
     volumes:
       - agent-data:/data
     read_only: true

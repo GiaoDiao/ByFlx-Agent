@@ -1,18 +1,25 @@
 #!/usr/bin/env bash
+if [ -z "${BASH_VERSION:-}" ] || [ "${BYFLX_BOOTSTRAP_SH:-}" = 1 ]; then
+  if ! command -v bash >/dev/null 2>&1; then
+    if [ -f /etc/alpine-release ] && command -v apk >/dev/null 2>&1 && [ "$(id -u)" = 0 ]; then
+      apk add --no-cache bash ca-certificates openssl || exit 1
+    else
+      echo 'Bash is required to install ByFlx.' >&2
+      exit 1
+    fi
+  fi
+  unset BYFLX_BOOTSTRAP_SH
+  exec bash "$0" "$@"
+fi
 set -euo pipefail
 
 # ==============================================================================
 # ByFlx Agent — Hardened GitHub Releases Installer & Upgrader (byflx.com · v1.8+)
 # Runs as dedicated non-root user with strict systemd sandboxing.
 #
-# Mainnet Usage:
-#   As root, download the installer and then run it. Use sudo bash as a non-root user.
-#   curl -fsSL https://github.com/GiaoDiao/ByFlx-Agent/releases/latest/download/install-agent.sh -o install-agent.sh &&
-#     bash install-agent.sh --server "wss://edge.byflx.com/ws/agent" --key "<32_CHAR_BYFLX_KEY>"
-# Local Dev Usage:
-#   sudo bash install-agent.sh --dev --server "ws://127.0.0.1:18080/ws/agent" --key "<32_CHAR_BYFLX_KEY>"
-# ==============================================================================
-
+# Copy a single-use installation command from the user console.
+TICKET=""
+RELEASE_BASE=""
 DEFAULT_REPO="__BYFLX_GITHUB_REPO__"
 if [ "${DEFAULT_REPO}" = "__BYFLX_GITHUB_""REPO__" ] || [ -z "${DEFAULT_REPO}" ]; then
   DEFAULT_REPO="GiaoDiao/ByFlx-Agent"
@@ -34,9 +41,6 @@ MIRROR="${GITHUB_MIRROR:-}"
 RELEASE_PUBKEY_HEX="${BYFLX_RELEASE_PUBKEY_HEX:-$DEFAULT_RELEASE_PUBKEY_HEX}"
 RELEASE_PUBKEY_2_HEX="${BYFLX_RELEASE_PUBKEY_2_HEX:-$DEFAULT_RELEASE_PUBKEY_2_HEX}"
 SERVER_URL="${SERVER_URL:-wss://edge.byflx.com/ws/agent}"
-FLUX_KEY="${BYFLX_KEY:-${FLUX_KEY:-}}"
-LISTEN_PORT="${LISTEN_PORT:-49152}"
-ADVERTISE_PORT="${ADVERTISE_PORT:-}"
 INSTALL_ROOT="/opt/byflx"
 INSTALL_DIR="$INSTALL_ROOT/bin"
 MANAGER_PATH="$INSTALL_ROOT/agent"
@@ -51,17 +55,8 @@ SYMLINK_PATH="/usr/local/bin/byflx-agent"
 SERVICE_NAME="byflx-agent"
 SERVICE_USER="byflx"
 ALLOW_REMOTE_UPGRADE="${ALLOW_REMOTE_UPGRADE:-true}"
-DAILY_LIMIT_GB="${DAILY_LIMIT_GB:-3}"
-MONTHLY_LIMIT_GB="${MONTHLY_LIMIT_GB:-60}"
-PER_TASK_LIMIT_MB="${PER_TASK_LIMIT_MB:-50}"
-MAX_BANDWIDTH_MBPS="${MAX_BANDWIDTH_MBPS:-20}"
-MIN_INTERVAL_SEC="${MIN_INTERVAL_SEC:-10}"
-MONTHLY_RESET_DAY="${MONTHLY_RESET_DAY:-1}"
-PACE_MODE="${PACE_MODE:-burst}"
-EXPLICIT_LOCAL_LIMITS="${EXPLICIT_LOCAL_LIMITS:-false}"
 TLS_CERT_FILE="${TLS_CERT_FILE:-}"
 TLS_KEY_FILE="${TLS_KEY_FILE:-}"
-FIREWALL_MODE="ask" # ask | open | skip
 ACTION="install"
 DOCKER_MODE=false
 DOCKER_IMAGE="${BYFLX_AGENT_IMAGE:-}"
@@ -69,23 +64,9 @@ DOCKER_IMAGE="${BYFLX_AGENT_IMAGE:-}"
 DEV_MODE="false"
 SET_DEV=0
 SET_SERVER=0
-SET_KEY=0
-SET_PORT=0
-SET_ADV_PORT=0
-SET_DAILY=0
-SET_MONTHLY=0
-SET_PER_TASK=0
-SET_MAX_BW=0
-SET_MIN_INT=0
-SET_RESET_DAY=0
-SET_PACE=0
 SET_TLS_CERT=0
 SET_TLS_KEY=0
 SET_NO_REMOTE_UP=0
-SET_FIREWALL=0
-SET_EXPLICIT_LIMITS=0
-CONFIG_FLAGS_PASSED=0
-
 log()  { printf "\033[1;36m[ByFlx]\033[0m %s\n" "$*"; }
 warn() { printf "\033[1;33m[ByFlx WARN]\033[0m %s\n" "$*" >&2; }
 err()  { printf "\033[1;31m[ByFlx ERROR]\033[0m %s\n" "$*" >&2; exit 1; }
@@ -97,21 +78,10 @@ ByFlx Agent Hardened Installer (byflx.com · Non-Root systemd)
 Options:
   --server <wss://...>         Coordinator WSS URL (default: wss://edge.byflx.com/ws/agent)
   --dev                       Allow loopback ws:// for local development
-  --key <32-char-key>          Account 32-char ByFlx access key (required for new install; register at https://byflx.com first)
-  --port <port>                Inbound TLS data-plane port (default: 49152, 0 = NAT outbound-only)
-  --advertise-port <port>      Public advertised port (use when behind port forwarding; defaults to --port)
-  --daily-gb <n>               Local hard daily limit in GiB (default: 3, 0 = unlimited)
-  --monthly-gb <n>             Local hard monthly limit in GiB (default: 60, 0 = unlimited)
-  --max-bw-mbps <n>            Local hard bandwidth limit in Mbps (default: 20, 0 = unlimited)
-  --per-task-mb <n>            Local hard per-task limit in MiB (default: 50)
-  --min-interval <sec>         Minimum interval between tasks in seconds (default: 10)
-  --reset-day <1-28>           Monthly quota billing reset day (default: 1)
-  --pace-mode <even|burst>     Speed pacing mode (default: burst)
-  --explicit-limits            Mark local limits as explicit install overrides (takes priority over FleetPolicy)
+  --ticket <ticket>            Single-use binding ticket from the console
+  --release-base <https-url>   Base URL for the selected build
   --tls-cert <path>            Optional custom TLS certificate PEM (BYOC mode)
   --tls-key <path>             Optional custom TLS private key PEM (BYOC mode)
-  --open-firewall              Automatically open TCP port in ufw/firewalld/iptables/nftables (works in pipe mode)
-  --no-firewall                Skip firewall rule modification
   --repo <owner/repo>          GitHub repository hosting releases
   --version <vX.Y.Z|latest>    Release tag to install (default: latest)
   --mirror <https://...>       Optional HTTPS GitHub download mirror prefix
@@ -168,15 +138,10 @@ while [ "$#" -gt 0 ]; do
     --server)
       parse_opt_val "$opt_name" "$has_eq" "$eq_val" "$@"
       SERVER_URL="$OPT_VAL"; SET_SERVER=1; CONFIG_FLAGS_PASSED=1; shift "$OPT_SHIFT" ;;
-    --key|--token)
+    --ticket|--release-base)
       parse_opt_val "$opt_name" "$has_eq" "$eq_val" "$@"
-      FLUX_KEY="$OPT_VAL"; SET_KEY=1; CONFIG_FLAGS_PASSED=1; shift "$OPT_SHIFT" ;;
-    --port)
-      parse_opt_val "$opt_name" "$has_eq" "$eq_val" "$@"
-      LISTEN_PORT="$OPT_VAL"; SET_PORT=1; CONFIG_FLAGS_PASSED=1; shift "$OPT_SHIFT" ;;
-    --advertise-port)
-      parse_opt_val "$opt_name" "$has_eq" "$eq_val" "$@"
-      ADVERTISE_PORT="$OPT_VAL"; SET_ADV_PORT=1; CONFIG_FLAGS_PASSED=1; shift "$OPT_SHIFT" ;;
+      if [ "$opt_name" = --ticket ]; then TICKET="$OPT_VAL"; else RELEASE_BASE="$OPT_VAL"; fi
+      shift "$OPT_SHIFT" ;;
     --repo)
       parse_opt_val "$opt_name" "$has_eq" "$eq_val" "$@"
       REPO="$OPT_VAL"; shift "$OPT_SHIFT" ;;
@@ -192,42 +157,12 @@ while [ "$#" -gt 0 ]; do
     --data-dir)
       parse_opt_val "$opt_name" "$has_eq" "$eq_val" "$@"
       DATA_DIR="$OPT_VAL"; shift "$OPT_SHIFT" ;;
-    --daily-gb)
-      parse_opt_val "$opt_name" "$has_eq" "$eq_val" "$@"
-      DAILY_LIMIT_GB="$OPT_VAL"; SET_DAILY=1; EXPLICIT_LOCAL_LIMITS="true"; CONFIG_FLAGS_PASSED=1; shift "$OPT_SHIFT" ;;
-    --monthly-gb)
-      parse_opt_val "$opt_name" "$has_eq" "$eq_val" "$@"
-      MONTHLY_LIMIT_GB="$OPT_VAL"; SET_MONTHLY=1; EXPLICIT_LOCAL_LIMITS="true"; CONFIG_FLAGS_PASSED=1; shift "$OPT_SHIFT" ;;
-    --max-bw-mbps)
-      parse_opt_val "$opt_name" "$has_eq" "$eq_val" "$@"
-      MAX_BANDWIDTH_MBPS="$OPT_VAL"; SET_MAX_BW=1; EXPLICIT_LOCAL_LIMITS="true"; CONFIG_FLAGS_PASSED=1; shift "$OPT_SHIFT" ;;
-    --per-task-mb)
-      parse_opt_val "$opt_name" "$has_eq" "$eq_val" "$@"
-      PER_TASK_LIMIT_MB="$OPT_VAL"; SET_PER_TASK=1; EXPLICIT_LOCAL_LIMITS="true"; CONFIG_FLAGS_PASSED=1; shift "$OPT_SHIFT" ;;
-    --min-interval)
-      parse_opt_val "$opt_name" "$has_eq" "$eq_val" "$@"
-      MIN_INTERVAL_SEC="$OPT_VAL"; SET_MIN_INT=1; EXPLICIT_LOCAL_LIMITS="true"; CONFIG_FLAGS_PASSED=1; shift "$OPT_SHIFT" ;;
-    --reset-day)
-      parse_opt_val "$opt_name" "$has_eq" "$eq_val" "$@"
-      MONTHLY_RESET_DAY="$OPT_VAL"; SET_RESET_DAY=1; EXPLICIT_LOCAL_LIMITS="true"; CONFIG_FLAGS_PASSED=1; shift "$OPT_SHIFT" ;;
-    --pace-mode)
-      parse_opt_val "$opt_name" "$has_eq" "$eq_val" "$@"
-      PACE_MODE="$OPT_VAL"; SET_PACE=1; EXPLICIT_LOCAL_LIMITS="true"; CONFIG_FLAGS_PASSED=1; shift "$OPT_SHIFT" ;;
-    --explicit-limits)
-      reject_flag_val "$opt_name" "$has_eq"
-      EXPLICIT_LOCAL_LIMITS="true"; SET_EXPLICIT_LIMITS=1; CONFIG_FLAGS_PASSED=1; shift ;;
     --tls-cert)
       parse_opt_val "$opt_name" "$has_eq" "$eq_val" "$@"
       TLS_CERT_FILE="$OPT_VAL"; SET_TLS_CERT=1; CONFIG_FLAGS_PASSED=1; shift "$OPT_SHIFT" ;;
     --tls-key)
       parse_opt_val "$opt_name" "$has_eq" "$eq_val" "$@"
       TLS_KEY_FILE="$OPT_VAL"; SET_TLS_KEY=1; CONFIG_FLAGS_PASSED=1; shift "$OPT_SHIFT" ;;
-    --open-firewall)
-      reject_flag_val "$opt_name" "$has_eq"
-      FIREWALL_MODE="open"; SET_FIREWALL=1; CONFIG_FLAGS_PASSED=1; shift ;;
-    --no-firewall)
-      reject_flag_val "$opt_name" "$has_eq"
-      FIREWALL_MODE="skip"; SET_FIREWALL=1; shift ;;
     --dev)
       reject_flag_val "$opt_name" "$has_eq"
       DEV_MODE="true"; SET_DEV=1; CONFIG_FLAGS_PASSED=1; shift ;;
@@ -253,18 +188,6 @@ while [ "$#" -gt 0 ]; do
     *) err "Unknown argument: $raw_arg (use --help)" ;;
   esac
 done
-
-# Eliminate stale host ADVERTISE_PORT env pollution and enforce NAT mode (port=0 -> advertise_port=0)
-if [ "$LISTEN_PORT" = "0" ]; then
-  if [ "$SET_ADV_PORT" -eq 1 ] && [ "$ADVERTISE_PORT" != "0" ]; then
-    warn "--port 0 (NAT mode) overrides --advertise-port ${ADVERTISE_PORT} -> 0."
-  fi
-  ADVERTISE_PORT="0"
-elif [ "$SET_PORT" -eq 1 ] && [ "$SET_ADV_PORT" -eq 0 ]; then
-  ADVERTISE_PORT="$LISTEN_PORT"
-elif [ -z "$ADVERTISE_PORT" ]; then
-  ADVERTISE_PORT="$LISTEN_PORT"
-fi
 
 # Strict input validation to block agent.env / systemd unit injection and unsafe --purge targets (AGENT-08, AGENT-10)
 reject_unsafe_chars() {
@@ -321,21 +244,6 @@ validate_version() {
   fi
 }
 
-validate_number() {
-  local label="$1" val="$2" pattern="$3"
-  reject_unsafe_chars "$label" "$val"
-  if ! printf '%s' "$val" | grep -Eq "$pattern"; then
-    err "Invalid numeric value for ${label}: ${val}"
-  fi
-}
-
-validate_pace_mode() {
-  case "$1" in
-    even|burst) ;;
-    *) err "Invalid --pace-mode: expected 'even' or 'burst' (got $1)." ;;
-  esac
-}
-
 validate_safe_dir() {
   local label="$1" p="$2"
   reject_unsafe_chars "$label" "$p"
@@ -379,17 +287,10 @@ validate_version "$VERSION"
 validate_mirror_url "$MIRROR"
 validate_release_pubkey "$RELEASE_PUBKEY_HEX"
 validate_release_pubkey "$RELEASE_PUBKEY_2_HEX"
-validate_pace_mode "$PACE_MODE"
-validate_number "--daily-gb" "$DAILY_LIMIT_GB" '^[0-9]+(\.[0-9]+)?$'
-validate_number "--monthly-gb" "$MONTHLY_LIMIT_GB" '^[0-9]+(\.[0-9]+)?$'
-validate_number "--per-task-mb" "$PER_TASK_LIMIT_MB" '^[0-9]+$'
-[[ "$PER_TASK_LIMIT_MB" =~ [1-9] ]] || err "Invalid --per-task-mb: must be >= 1."
-validate_number "--max-bw-mbps" "$MAX_BANDWIDTH_MBPS" '^[0-9]+$'
-validate_number "--min-interval" "$MIN_INTERVAL_SEC" '^[0-9]+$'
-validate_number "--reset-day" "$MONTHLY_RESET_DAY" '^[0-9]+$'
-if [ "$MONTHLY_RESET_DAY" -lt 1 ] || [ "$MONTHLY_RESET_DAY" -gt 28 ]; then
-  err "Invalid --reset-day: must be between 1 and 28 (got ${MONTHLY_RESET_DAY})."
+if [ "$DEV_MODE" != true ] || [[ ! "$RELEASE_BASE" =~ ^http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?/ ]]; then
+  validate_mirror_url "$RELEASE_BASE"
 fi
+if [ -n "$TICKET" ] && [[ ! "$TICKET" =~ ^bt1_[0-9a-f]{64}$ ]]; then err "Invalid ticket. Copy a new install command from the console."; fi
 validate_optional_file_path "--tls-cert" "$TLS_CERT_FILE"
 validate_optional_file_path "--tls-key" "$TLS_KEY_FILE"
 
@@ -418,6 +319,7 @@ detect_platform() {
     riscv64) ARCH="riscv64" ;;
     *) err "Unsupported architecture: $raw_arch. See the release platform table or use --docker on a supported Docker host." ;;
   esac
+  if [ "$ARCH" = arm64 ] && [ "$(getconf LONG_BIT 2>/dev/null || true)" = 32 ]; then ARCH=armv7; fi
   if [ "$OS" = "darwin" ] && [[ "$ARCH" != "amd64" && "$ARCH" != "arm64" ]]; then
     err "Unsupported macOS architecture: $raw_arch."
   fi
@@ -433,6 +335,8 @@ ensure_service_user() {
     [ -x "$nologin" ] || nologin="/bin/false"
     if command -v useradd >/dev/null 2>&1; then
       useradd --system --no-create-home --shell "$nologin" "$SERVICE_USER"
+    elif [ -f /etc/alpine-release ]; then
+      adduser -S -D -H -s "$nologin" "$SERVICE_USER"
     elif command -v adduser >/dev/null 2>&1; then
       adduser --system --no-create-home --group --shell "$nologin" "$SERVICE_USER"
     else
@@ -444,8 +348,12 @@ ensure_service_user() {
 
 download_file() {
   local url="$1" dest="$2"
+  if [ "$DEV_MODE" = true ] && [[ "$url" =~ ^http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?/ ]]; then
+    curl -fsS --retry 2 --max-time 45 -o "$dest" "$url"
+    return
+  fi
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 --connect-timeout 15 -o "$dest" "$url"
+    curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 60 -o "$dest" "$url"
   elif command -v wget >/dev/null 2>&1; then
     wget -qO "$dest" "$url"
   else
@@ -665,162 +573,36 @@ extract_manifest_sha256() {
   ' "$manifest_file"
 }
 
-validate_port() {
-  local p="$1"
-  if ! printf '%s' "$p" | grep -Eq '^[0-9]+$'; then
-    err "Invalid port: $p"
-  fi
-  if [ "$p" -ne 0 ] && { [ "$p" -lt 1024 ] || [ "$p" -gt 65535 ]; }; then
-    err "Port must be 0 (NAT mode) or between 1024 and 65535 (got $p)."
-  fi
-}
-
-has_byflx_letters() {
-  local lower
-  lower="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
-  case "$lower" in
-    *b*) ;; *) return 1 ;;
-  esac
-  case "$lower" in
-    *y*) ;; *) return 1 ;;
-  esac
-  case "$lower" in
-    *f*) ;; *) return 1 ;;
-  esac
-  case "$lower" in
-    *l*) ;; *) return 1 ;;
-  esac
-  case "$lower" in
-    *x*) ;; *) return 1 ;;
-  esac
-  return 0
-}
-
-validate_install_access_key() {
-  # Strip leading/trailing whitespace only (matching Go strings.TrimSpace without merging internal lines)
-  FLUX_KEY="${FLUX_KEY#"${FLUX_KEY%%[![:space:]]*}"}"
-  FLUX_KEY="${FLUX_KEY%"${FLUX_KEY##*[![:space:]]}"}"
-  if [ -n "$FLUX_KEY" ]; then
-    if [[ ! "$FLUX_KEY" =~ ^[A-Za-z0-9]{32}$ ]] || ! has_byflx_letters "$FLUX_KEY"; then
-      err "Invalid --key / BYFLX_KEY: expected a 32-character alphanumeric ByFlx access key registered at https://byflx.com."
-    fi
-    return
-  fi
-
-  local existing_key_file="${DATA_DIR}/access.key"
-  if [ -s "$existing_key_file" ]; then
-    local existing_key
-    existing_key="$(<"$existing_key_file")"
-    existing_key="${existing_key#"${existing_key%%[![:space:]]*}"}"
-    existing_key="${existing_key%"${existing_key##*[![:space:]]}"}"
-    if [ -n "$existing_key" ]; then
-      if [[ ! "$existing_key" =~ ^[A-Za-z0-9]{32}$ ]] || ! has_byflx_letters "$existing_key"; then
-        err "Existing ${existing_key_file} is invalid. Please pass a valid 32-character --key registered at https://byflx.com."
-      fi
-      log "Reusing existing access key from ${existing_key_file}."
-      return
-    fi
-  fi
-
-  err "Missing required --key (or BYFLX_KEY). Keyless auto-registration is disabled. Please register at https://byflx.com first to obtain your 32-character access key, then re-run with --key \"<32_CHAR_BYFLX_KEY>\"."
-}
-
-configure_firewall() {
-  local port="$1"
-  if [ "$port" -eq 0 ] || [ "$OS" != "linux" ]; then
-    return
-  fi
-
-  local fw_tool=""
-  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
-    fw_tool="ufw"
-  elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
-    fw_tool="firewalld"
-  elif command -v iptables >/dev/null 2>&1 && { [ "$FIREWALL_MODE" = "open" ] || iptables -S INPUT 2>/dev/null | grep -Eq '^-P INPUT (DROP|REJECT)|^-A INPUT '; }; then
-    fw_tool="iptables"
-  elif command -v nft >/dev/null 2>&1; then
-    fw_tool="nft"
-  fi
-
-  if [ -n "$fw_tool" ] && [ "$FIREWALL_MODE" != "skip" ]; then
-    local do_open="false"
-    if [ "$FIREWALL_MODE" = "open" ]; then
-      do_open="true"
-    elif [ -t 0 ]; then
-      printf "\033[1;36m[ByFlx]\033[0m Detected firewall (%s). Open TCP port %s now? [y/N]: " "$fw_tool" "$port"
-      read -r ans || true
-      case "$ans" in
-        y|Y|yes|YES) do_open="true" ;;
-      esac
-    else
-      warn "Non-interactive pipe mode detected with firewall (${fw_tool}); pass --open-firewall to auto-open TCP ${port}."
-    fi
-    if [ "$do_open" = "true" ]; then
-      case "$fw_tool" in
-        ufw)
-          if ufw allow "${port}/tcp" comment "ByFlx Agent" >/dev/null 2>&1; then
-            log "Opened TCP ${port} in ufw"
-          else
-            warn "Failed to open TCP ${port} in ufw; please allow it manually."
-          fi
-          ;;
-        firewalld)
-          if firewall-cmd --permanent --add-port="${port}/tcp" >/dev/null 2>&1 && firewall-cmd --reload >/dev/null 2>&1; then
-            log "Opened TCP ${port} in firewalld"
-          else
-            warn "Failed to open TCP ${port} in firewalld; please allow it manually."
-          fi
-          ;;
-        iptables)
-          if iptables -C INPUT -p tcp --dport "${port}" -j ACCEPT >/dev/null 2>&1; then
-            log "TCP ${port} already allowed in iptables"
-          elif iptables -I INPUT -p tcp --dport "${port}" -j ACCEPT >/dev/null 2>&1; then
-            log "Opened TCP ${port} in iptables"
-          else
-            warn "Failed to add iptables rule for TCP ${port}; please allow it manually."
-          fi
-          if command -v ip6tables >/dev/null 2>&1; then
-            if ! ip6tables -C INPUT -p tcp --dport "${port}" -j ACCEPT >/dev/null 2>&1; then
-              ip6tables -I INPUT -p tcp --dport "${port}" -j ACCEPT >/dev/null 2>&1 || true
-            fi
-          fi
-          if command -v netfilter-persistent >/dev/null 2>&1; then
-            netfilter-persistent save >/dev/null 2>&1 || true
-          fi
-          ;;
-        nft)
-          warn "nftables detected; please add TCP dport ${port} accept rule to your input chain if needed."
-          ;;
-      esac
-    fi
-  elif [ "$FIREWALL_MODE" = "open" ]; then
-    log "No active ufw/firewalld/iptables/nftables detected; skipping local firewall rule."
-  fi
-  warn "请确认云厂商安全组 / 机房防火墙已放行 TCP ${port}（否则节点将以 NAT 模式运行）。"
+write_ticket() {
+  [ -n "$TICKET" ] || return 0
+  local temp
+  temp="$(mktemp "$DATA_DIR/.ticket.XXXXXXXX")"
+  printf '%s' "$TICKET" > "$temp"
+  chmod 0600 "$temp"
+  chown "$SERVICE_USER" "$temp"
+  mv -f "$temp" "$DATA_DIR/install.ticket"
 }
 
 wait_for_probe_result() {
   local status_file="${DATA_DIR}/status.json"
   local waited=0
-  log "Waiting up to 15s for Coordinator reachability probe result..."
-  while [ "$waited" -lt 15 ]; do
-    if [ -f "$status_file" ] && grep -q '"online"[[:space:]]*:[[:space:]]*true' "$status_file" 2>/dev/null; then
-      local reach probe_err adv_port
-      reach="$(grep -o '"reachability"[[:space:]]*:[[:space:]]*"[^"]*"' "$status_file" | head -n1 | cut -d'"' -f4 || true)"
-      probe_err="$(grep -o '"probe_error"[[:space:]]*:[[:space:]]*"[^"]*"' "$status_file" | head -n1 | cut -d'"' -f4 || true)"
-      adv_port="$(grep -o '"advertise_port"[[:space:]]*:[[:space:]]*[0-9]*' "$status_file" | head -n1 | awk -F: '{print $2}' | tr -d ' ' || true)"
-      [ -n "$adv_port" ] || adv_port="$ADVERTISE_PORT"
-      if [ "$reach" = "public" ]; then
-        log "✅ 公网节点：端口 ${adv_port} 哈希路径探测可达，可与全网所有节点配对"
+  log "Waiting for Agent authentication..."
+  while [ "$waited" -lt 30 ]; do
+    if [ -f "$status_file" ] && grep -q '"state"[[:space:]]*:[[:space:]]*"rejected"' "$status_file"; then
+      err "Agent access rejected. Check account access and copy a new installation command from the console."
+    fi
+    if [ -f "$status_file" ] && grep -q '"online"[[:space:]]*:[[:space:]]*true' "$status_file"; then
+      if grep -q '"reachability"[[:space:]]*:[[:space:]]*"public"' "$status_file"; then
+        log "Connected. Waiting for tasks."
       else
-        warn "⚠️ NAT 节点：端口 ${adv_port} 暂不可从公网访问（原因：${probe_err:-连接超时/未放行}），请检查云安全组与系统防火墙；当前仅可与公网节点配对"
+        log "Connected (outbound only). Waiting for a reachable peer."
       fi
       return
     fi
     sleep 1
     waited=$((waited + 1))
   done
-  warn "未在 15 秒内收到探测结果，请查看日志：journalctl -u ${SERVICE_NAME} -n 30 --no-pager"
+  warn "Installed; connection not confirmed. Check the console or Agent logs."
 }
 
 resolve_install_layout() {
@@ -871,6 +653,14 @@ resolve_install_layout() {
 
 uninstall_agent() {
   local purge="$1" file
+  if [ -f /Library/LaunchDaemons/com.byflx.agent.plist ]; then
+    launchctl bootout system/com.byflx.agent 2>/dev/null || true
+    rm -f /Library/LaunchDaemons/com.byflx.agent.plist
+  elif [ -f /etc/init.d/byflx-agent ]; then
+    rc-service byflx-agent stop
+    rc-update del byflx-agent default
+    rm -f /etc/init.d/byflx-agent
+  fi
   if [ "$purge" = "true" ]; then
     case "$(basename "$DATA_DIR" | tr '[:upper:]' '[:lower:]')" in
       *byflx*|*fluxnet*|*bytetide*) ;;
@@ -891,7 +681,7 @@ uninstall_agent() {
   rmdir -- "$INSTALL_DIR" 2>/dev/null || true
   if [ "$purge" = "true" ]; then
     rm -f -- "$CONFIG_DIR/agent.env"
-    for file in access.key coordinator.pin endpoint.key endpoint.meta.json fluxnet.key quota.json status.json tls.crt tls.key pending_receipts.json upgrade.pending .local_limits.sha256 .local_limits.pending; do
+    for file in install.ticket access.key coordinator.pin endpoint.key endpoint.meta.json fluxnet.key quota.json status.json tls.crt tls.key pending_receipts.json upgrade.pending .local_limits.sha256 .local_limits.pending; do
       rm -f -- "$DATA_DIR/$file"
     done
     rmdir -- "$CONFIG_DIR" 2>/dev/null || true
@@ -920,8 +710,6 @@ install_docker_agent() (
   [ "$(docker info --format '{{.OSType}}')" = "linux" ] || err "The Agent image requires Linux containers."
   [ "$DEV_MODE" = false ] || err "Use a wss:// coordinator for Docker installation."
   validate_server_url "$SERVER_URL"
-  validate_port "$LISTEN_PORT"
-  validate_port "$ADVERTISE_PORT"
   if [ -z "$DOCKER_IMAGE" ]; then
     DOCKER_IMAGE="ghcr.io/$(printf '%s' "$REPO" | tr '[:upper:]' '[:lower:]'):$VERSION"
   fi
@@ -934,20 +722,9 @@ install_docker_agent() (
   env_tmp="$(mktemp "$DOCKER_DIR/.agent.env.XXXXXXXX")"
   compose_tmp="$(mktemp "$DOCKER_DIR/.compose.XXXXXXXX")"
   trap 'rm -f -- "${env_tmp:-}" "${compose_tmp:-}"' EXIT
-  if [ -z "$FLUX_KEY" ] && [ -f "$DOCKER_DIR/agent.env" ]; then
-    FLUX_KEY="$(sed -n 's/^BYFLX_KEY=//p' "$DOCKER_DIR/agent.env")"
-  fi
-  if [ -n "$FLUX_KEY" ] || [ ! -f "$DOCKER_DIR/agent.env" ]; then
-    DATA_DIR="$DOCKER_DIR"
-    validate_install_access_key
-  fi
+  [ -n "$TICKET" ] || err "Copy a Docker installation command from the console."
   {
     printf 'SERVER_URL=%s\n' "$SERVER_URL"
-    if [ -n "$FLUX_KEY" ]; then printf 'BYFLX_KEY=%s\n' "$FLUX_KEY"; fi
-    printf 'LISTEN_PORT=%s\nADVERTISE_PORT=%s\n' "$LISTEN_PORT" "$ADVERTISE_PORT"
-    for name in DAILY_LIMIT_GB MONTHLY_LIMIT_GB PER_TASK_LIMIT_MB MAX_BANDWIDTH_MBPS MIN_INTERVAL_SEC MONTHLY_RESET_DAY PACE_MODE EXPLICIT_LOCAL_LIMITS; do
-      printf '%s=%s\n' "$name" "${!name}"
-    done
   } > "$env_tmp"
   {
     cat <<EOF
@@ -966,15 +743,24 @@ services:
     mem_limit: 192m
     pids_limit: 128
 EOF
-    if [ "$LISTEN_PORT" -ne 0 ]; then printf '    ports: ["%s:%s/tcp"]\n' "$ADVERTISE_PORT" "$LISTEN_PORT"; fi
     printf 'volumes:\n  agent-data:\n'
   } > "$compose_tmp"
   docker pull "$DOCKER_IMAGE"
   mv -f -- "$env_tmp" "$DOCKER_DIR/agent.env"
   mv -f -- "$compose_tmp" "$DOCKER_DIR/compose.yaml"
   install_manager
-  docker_agent_compose up -d
-  log "Docker Agent installed. Manage it with $MANAGER_PATH status."
+  docker_agent_compose stop byflx-agent
+  printf '%s' "$TICKET" | docker_agent_compose run --rm --no-deps -T byflx-agent -prepare-ticket
+  docker_agent_compose up -d --force-recreate
+  for _ in {1..15}; do
+    if check="$(docker_agent_compose exec -T byflx-agent /byflx-agent -healthcheck 2>&1)"; then
+      log "Connected. Manage the Docker Agent with $MANAGER_PATH status."
+      exit 0
+    fi
+    if [[ "$check" == *"access rejected"* ]]; then err "$check"; fi
+    sleep 2
+  done
+  warn "Container installed; connection not confirmed. Check $MANAGER_PATH logs."
 )
 
 install_manager() (
@@ -1001,7 +787,6 @@ Usage: ./agent <command>
   status           Show service status
   logs [--follow]  Show recent service logs, optionally follow them
   version          Show the installed Agent version
-  show-key         Print the saved account access key
   upgrade          Pull and apply the configured image (Docker installs)
   uninstall | delete
                    Remove the service and binary, keeping config and node data
@@ -1039,7 +824,6 @@ if [ -f "$DOCKER_DIR/compose.yaml" ] || { [ -d "$DOCKER_DIR" ] && [ ! -x "$BIN_P
         docker_agent_compose logs --tail 50
       else err "Usage: ./agent logs [--follow]."; fi ;;
     version) docker_agent_compose run --rm --no-deps byflx-agent -version ;;
-    show-key) docker_agent_compose exec -T byflx-agent /byflx-agent -show-key ;;
     delete|uninstall) docker_agent_compose down ;;
     purge)
       [ "$(id -u)" -eq 0 ] || as_root "$MANAGER_PATH" purge
@@ -1081,13 +865,18 @@ case "$command_name" in
     [ -x "$BIN_PATH" ] || err "Agent binary not found at $BIN_PATH."
     exec "$BIN_PATH" -version
     ;;
-  show-key)
-    [ "$(id -u)" -eq 0 ] || as_root "$MANAGER_PATH" show-key
-    resolve_install_layout
-    [ -x "$BIN_PATH" ] || err "Agent binary not found at $BIN_PATH."
-    exec "$BIN_PATH" -show-key -data-dir "$DATA_DIR"
-    ;;
   start|run|stop|restart|status)
+    if [ -f /etc/init.d/byflx-agent ]; then
+      [ "$command_name" != run ] || command_name=start
+      as_root rc-service byflx-agent "$command_name"
+    elif [ -f /Library/LaunchDaemons/com.byflx.agent.plist ]; then
+      case "$command_name" in
+        status) exec launchctl print system/com.byflx.agent ;;
+        stop) as_root launchctl bootout system/com.byflx.agent ;;
+        restart) as_root launchctl kickstart -k system/com.byflx.agent ;;
+        *) as_root launchctl bootstrap system /Library/LaunchDaemons/com.byflx.agent.plist ;;
+      esac
+    fi
     if [ ! -f "$UNIT_PATH" ] || [ ! -d /run/systemd/system ]; then
       case "$command_name" in
         start|run) run_foreground ;;
@@ -1160,7 +949,9 @@ install_binary() (
   fi
   mkdir -p "$INSTALL_DIR"
   local base_url
-  if [ "$VERSION" = "latest" ]; then
+  if [ -n "$RELEASE_BASE" ]; then
+    base_url="${RELEASE_BASE%/}"
+  elif [ "$VERSION" = "latest" ]; then
     base_url="https://github.com/${REPO}/releases/latest/download"
   else
     base_url="https://github.com/${REPO}/releases/download/${VERSION}"
@@ -1218,7 +1009,8 @@ install_binary() (
   version_output="$(run_unprivileged_version_check "$staged" 2>&1)" || err "Downloaded binary failed unprivileged -version self-check."
 
   if [ "$OS" = "linux" ]; then
-    mv -fT -- "$staged" "$BIN_PATH"
+    [ ! -d "$BIN_PATH" ] || err "Invalid installation target."
+    mv -f -- "$staged" "$BIN_PATH"
     chmod 0755 "$INSTALL_DIR"
     if [ "$ALLOW_REMOTE_UPGRADE" = "true" ]; then
       chown "$SERVICE_USER:$(id -gn "$SERVICE_USER")" "$INSTALL_DIR"
@@ -1229,66 +1021,12 @@ install_binary() (
     [ ! -d "$BIN_PATH" ] || err "Agent binary path is a directory: $BIN_PATH"
     mv -f -- "$staged" "$BIN_PATH"
   fi
+  mkdir -p /usr/local/bin
   ln -sf "$BIN_PATH" "$SYMLINK_PATH"
   rm -rf -- "$tmp_dir"
   INSTALL_TMP_DIR=""
   log "Installed binary -> ${BIN_PATH} (symlink ${SYMLINK_PATH}) ($version_output)"
 )
-
-is_managed_env_key() {
-  case "$1" in
-    SERVER_URL|DEV_MODE|BYFLX_KEY|FLUX_KEY|LISTEN_PORT|ADVERTISE_PORT|DATA_DIR|INSTALL_MODE|GITHUB_REPO|ALLOW_REMOTE_UPGRADE|DAILY_LIMIT_GB|MONTHLY_LIMIT_GB|PER_TASK_LIMIT_MB|MAX_BANDWIDTH_MBPS|MIN_INTERVAL_SEC|MONTHLY_RESET_DAY|PACE_MODE|EXPLICIT_LOCAL_LIMITS|TLS_CERT_FILE|TLS_KEY_FILE)
-      return 0 ;;
-    *)
-      return 1 ;;
-  esac
-}
-
-extract_custom_env_lines() {
-  local env_file="$1"
-  [ -f "$env_file" ] || return 0
-  local line key
-  while IFS= read -r line || [ -n "$line" ]; do
-    case "$line" in
-      ""|\#*) continue ;;
-      *=*)
-        key="${line%%=*}"
-        if ! is_managed_env_key "$key"; then
-          printf '%s\n' "$line"
-        fi
-        ;;
-    esac
-  done < "$env_file"
-}
-
-upsert_env_key() {
-  local env_file="$1" key="$2" val="$3"
-  local tmp_file="${env_file}.tmp.$$"
-  local found=0 line cur_key
-  (
-    umask 077
-    : > "$tmp_file"
-    if [ -f "$env_file" ]; then
-      while IFS= read -r line || [ -n "$line" ]; do
-        case "$line" in
-          *=*)
-            cur_key="${line%%=*}"
-            if [ "$cur_key" = "$key" ]; then
-              printf '%s=%s\n' "$key" "$val" >> "$tmp_file"
-              found=1
-              continue
-            fi
-            ;;
-        esac
-        printf '%s\n' "$line" >> "$tmp_file"
-      done < "$env_file"
-    fi
-    if [ "$found" -eq 0 ]; then
-      printf '%s=%s\n' "$key" "$val" >> "$tmp_file"
-    fi
-  )
-  mv -f "$tmp_file" "$env_file"
-}
 
 fix_agent_env_perms() {
   local env_file="${CONFIG_DIR}/agent.env"
@@ -1300,101 +1038,31 @@ fix_agent_env_perms() {
   fi
 }
 
-merge_upgrade_agent_env() {
-  local env_file="${CONFIG_DIR}/agent.env"
-  if [ ! -f "$env_file" ]; then
-    warn "No existing ${env_file} found; --upgrade only updated the binary. Re-run without --upgrade to write full configuration."
-    return 0
-  fi
-  log "Merging passed configuration flags into existing ${env_file} during --upgrade..."
-  if [ "$SET_SERVER" -eq 1 ]; then
-    validate_server_url "$SERVER_URL"
-    upsert_env_key "$env_file" "SERVER_URL" "$SERVER_URL"
-  fi
-  if [ "$SET_DEV" -eq 1 ] || [ "$SET_SERVER" -eq 1 ]; then
-    upsert_env_key "$env_file" "DEV_MODE" "$DEV_MODE"
-  fi
-  if [ "$SET_KEY" -eq 1 ]; then
-    validate_install_access_key
-    upsert_env_key "$env_file" "BYFLX_KEY" "$FLUX_KEY"
-    upsert_env_key "$env_file" "FLUX_KEY" "$FLUX_KEY"
-  fi
-  if [ "$SET_PORT" -eq 1 ]; then
-    validate_port "$LISTEN_PORT"
-    upsert_env_key "$env_file" "LISTEN_PORT" "$LISTEN_PORT"
-    if [ "$LISTEN_PORT" = "0" ] || [ "$SET_ADV_PORT" -eq 0 ]; then
-      upsert_env_key "$env_file" "ADVERTISE_PORT" "$ADVERTISE_PORT"
-    fi
-  fi
-  if [ "$SET_ADV_PORT" -eq 1 ]; then
-    validate_port "$ADVERTISE_PORT"
-    upsert_env_key "$env_file" "ADVERTISE_PORT" "$ADVERTISE_PORT"
-  fi
-  [ "$SET_DAILY" -eq 1 ] && upsert_env_key "$env_file" "DAILY_LIMIT_GB" "$DAILY_LIMIT_GB"
-  [ "$SET_MONTHLY" -eq 1 ] && upsert_env_key "$env_file" "MONTHLY_LIMIT_GB" "$MONTHLY_LIMIT_GB"
-  [ "$SET_PER_TASK" -eq 1 ] && upsert_env_key "$env_file" "PER_TASK_LIMIT_MB" "$PER_TASK_LIMIT_MB"
-  [ "$SET_MAX_BW" -eq 1 ] && upsert_env_key "$env_file" "MAX_BANDWIDTH_MBPS" "$MAX_BANDWIDTH_MBPS"
-  [ "$SET_MIN_INT" -eq 1 ] && upsert_env_key "$env_file" "MIN_INTERVAL_SEC" "$MIN_INTERVAL_SEC"
-  [ "$SET_RESET_DAY" -eq 1 ] && upsert_env_key "$env_file" "MONTHLY_RESET_DAY" "$MONTHLY_RESET_DAY"
-  [ "$SET_PACE" -eq 1 ] && upsert_env_key "$env_file" "PACE_MODE" "$PACE_MODE"
-  if [ "$EXPLICIT_LOCAL_LIMITS" = "true" ]; then
-    upsert_env_key "$env_file" "EXPLICIT_LOCAL_LIMITS" "true"
-  fi
-  [ "$SET_TLS_CERT" -eq 1 ] && upsert_env_key "$env_file" "TLS_CERT_FILE" "$TLS_CERT_FILE"
-  [ "$SET_TLS_KEY" -eq 1 ] && upsert_env_key "$env_file" "TLS_KEY_FILE" "$TLS_KEY_FILE"
-  [ "$SET_NO_REMOTE_UP" -eq 1 ] && upsert_env_key "$env_file" "ALLOW_REMOTE_UPGRADE" "$ALLOW_REMOTE_UPGRADE"
-  fix_agent_env_perms
-  if [ "$FIREWALL_MODE" = "open" ] && [ "$SET_PORT" -eq 1 ]; then
-    configure_firewall "$LISTEN_PORT"
-  fi
-}
-
 write_systemd_service() {
   mkdir -p "$DATA_DIR" "$CONFIG_DIR"
   chmod 0700 "$DATA_DIR"
   chmod 0750 "$CONFIG_DIR"
 
   local env_file="${CONFIG_DIR}/agent.env"
-  local custom_env=""
-  if [ -f "$env_file" ]; then
-    log "Existing ${env_file} detected (reinstall); updating managed settings and preserving custom variables."
-    custom_env="$(extract_custom_env_lines "$env_file" || true)"
-  fi
-
   local tmp_env="${env_file}.tmp.$$"
   (
     umask 077
     {
       printf 'SERVER_URL=%s\n' "$SERVER_URL"
       printf 'DEV_MODE=%s\n' "$DEV_MODE"
-      if [ -n "$FLUX_KEY" ]; then
-        printf 'BYFLX_KEY=%s\n' "$FLUX_KEY"
-        printf 'FLUX_KEY=%s\n' "$FLUX_KEY"
-      fi
-      printf 'LISTEN_PORT=%s\n' "$LISTEN_PORT"
-      printf 'ADVERTISE_PORT=%s\n' "$ADVERTISE_PORT"
       printf 'DATA_DIR=%s\n' "$DATA_DIR"
       printf 'INSTALL_MODE=script\n'
       printf 'GITHUB_REPO=%s\n' "$REPO"
       printf 'ALLOW_REMOTE_UPGRADE=%s\n' "$ALLOW_REMOTE_UPGRADE"
-      printf 'DAILY_LIMIT_GB=%s\n' "$DAILY_LIMIT_GB"
-      printf 'MONTHLY_LIMIT_GB=%s\n' "$MONTHLY_LIMIT_GB"
-      printf 'PER_TASK_LIMIT_MB=%s\n' "$PER_TASK_LIMIT_MB"
-      printf 'MAX_BANDWIDTH_MBPS=%s\n' "$MAX_BANDWIDTH_MBPS"
-      printf 'MIN_INTERVAL_SEC=%s\n' "$MIN_INTERVAL_SEC"
-      printf 'MONTHLY_RESET_DAY=%s\n' "$MONTHLY_RESET_DAY"
-      printf 'PACE_MODE=%s\n' "$PACE_MODE"
-      printf 'EXPLICIT_LOCAL_LIMITS=%s\n' "$EXPLICIT_LOCAL_LIMITS"
       printf 'TLS_CERT_FILE=%s\n' "$TLS_CERT_FILE"
       printf 'TLS_KEY_FILE=%s\n' "$TLS_KEY_FILE"
-      if [ -n "$custom_env" ]; then
-        printf '%s\n' "$custom_env"
-      fi
     } > "$tmp_env"
   )
   mv -f "$tmp_env" "$env_file"
 
   fix_agent_env_perms
+  write_ticket
+  rm -f -- "$DATA_DIR/status.json"
   if id -u "$SERVICE_USER" >/dev/null 2>&1; then
     chown -R "$SERVICE_USER:$(id -gn "$SERVICE_USER")" "$DATA_DIR"
   fi
@@ -1469,15 +1137,51 @@ EOF
       log "View logs: journalctl -u ${SERVICE_NAME} -f"
       wait_for_probe_result
     else
-      warn "Service failed to start immediately; inspect: journalctl -u ${SERVICE_NAME} -n 30 --no-pager"
+      err "Service failed to start; inspect: journalctl -u ${SERVICE_NAME} -n 30 --no-pager"
     fi
+  elif [ "$OS" = darwin ]; then
+    local plist=/Library/LaunchDaemons/com.byflx.agent.plist
+    launchctl bootout system/com.byflx.agent 2>/dev/null || true
+    /usr/bin/plutil -create xml1 "$plist"
+    /usr/bin/plutil -insert Label -string com.byflx.agent "$plist"
+    /usr/bin/plutil -insert UserName -string "$SERVICE_USER" "$plist"
+    /usr/bin/plutil -insert ProgramArguments -array "$plist"
+    /usr/bin/plutil -insert ProgramArguments.0 -string "$BIN_PATH" "$plist"
+    /usr/bin/plutil -insert EnvironmentVariables -dictionary "$plist"
+    while IFS='=' read -r name value; do
+      /usr/bin/plutil -insert "EnvironmentVariables.$name" -string "$value" "$plist"
+    done < "$env_file"
+    /usr/bin/plutil -insert RunAtLoad -bool YES "$plist"
+    /usr/bin/plutil -insert KeepAlive -bool YES "$plist"
+    chmod 0644 "$plist"
+    launchctl bootstrap system "$plist"
+    wait_for_probe_result
+  elif command -v rc-service >/dev/null; then
+    cat > /etc/init.d/byflx-agent <<EOF
+#!/sbin/openrc-run
+command="$BIN_PATH"
+command_user="$SERVICE_USER"
+supervisor="supervise-daemon"
+respawn_delay=5
+depend() { need net; }
+while IFS='=' read -r key value; do export "\$key=\$value"; done < "$env_file"
+EOF
+    chmod 0755 /etc/init.d/byflx-agent
+    rc-update add byflx-agent default
+    rc-service byflx-agent restart
+    wait_for_probe_result
   else
-    log "Run in the foreground: cd $INSTALL_ROOT && ./agent run"
+    err "No supported service manager detected."
   fi
 }
 
 require_root
 resolve_install_layout
+if [ "$ACTION" = install ]; then
+  mkdir -p -m 0755 "$INSTALL_ROOT"
+  mkdir "$INSTALL_ROOT/.install-lock" 2>/dev/null || err "Agent installation already running."
+  trap 'rmdir "$INSTALL_ROOT/.install-lock" 2>/dev/null || true' EXIT
+fi
 if [ "$DOCKER_MODE" = true ]; then
   [ "$ACTION" = install ] || err "Use $MANAGER_PATH uninstall or purge for a Docker deployment."
   (install_docker_agent)
@@ -1517,9 +1221,6 @@ case "$ACTION" in
     fi
     install_binary
     install_manager
-    if [ "$CONFIG_FLAGS_PASSED" -eq 1 ]; then
-      merge_upgrade_agent_env
-    fi
     if [ -f "$UNIT_PATH" ] && command -v systemctl >/dev/null 2>&1; then
       systemctl restart "$SERVICE_NAME"
       log "Restarted ${SERVICE_NAME} with new binary."
@@ -1530,12 +1231,12 @@ case "$ACTION" in
     if [ "$OS" = "darwin" ]; then SERVICE_USER=nobody; fi
     [ -n "$SERVER_URL" ] || err "Missing --server <wss://your-domain/ws/agent> (or SERVER_URL env var)."
     validate_server_url "$SERVER_URL"
-    validate_install_access_key
-    validate_port "$LISTEN_PORT"
-    validate_port "$ADVERTISE_PORT"
+    [ -n "$TICKET" ] || [ -f "$DATA_DIR/fluxnet.key" ] || err "Copy an installation command from the console."
+    if [ "$OS" = linux ] && [ ! -d /run/systemd/system ] && ! command -v rc-service >/dev/null; then
+      err "No systemd or OpenRC detected. Use the Docker installer on a supported host."
+    fi
     install_binary
     install_manager
-    configure_firewall "$LISTEN_PORT"
     write_systemd_service
     ;;
 esac

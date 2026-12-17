@@ -37,14 +37,15 @@ type Options struct {
 }
 
 type persistedQuota struct {
-	BootID        string            `json:"boot_id,omitempty"`
-	DayKey        string            `json:"day_key"`
-	MonthKey      string            `json:"month_key"`
-	UsedDaily     uint64            `json:"used_daily"`
-	UsedMonthly   uint64            `json:"used_monthly"`
-	Reserved      map[string]uint64 `json:"reserved,omitempty"`
-	QuotaTimezone string            `json:"quota_timezone,omitempty"`
-	ResetDay      int               `json:"reset_day,omitempty"`
+	Limits        protocol.LocalLimits `json:"limits"`
+	BootID        string               `json:"boot_id,omitempty"`
+	DayKey        string               `json:"day_key"`
+	MonthKey      string               `json:"month_key"`
+	UsedDaily     uint64               `json:"used_daily"`
+	UsedMonthly   uint64               `json:"used_monthly"`
+	Reserved      map[string]uint64    `json:"reserved,omitempty"`
+	QuotaTimezone string               `json:"quota_timezone,omitempty"`
+	ResetDay      int                  `json:"reset_day,omitempty"`
 }
 
 // Guard enforces local hard protection limits (daily/monthly byte caps + durable reservations + token-bucket bandwidth throttling).
@@ -54,7 +55,7 @@ type Guard struct {
 	bootID         string
 	overheadFactor float64
 
-	local       protocol.LocalLimits
+	dirty       bool
 	effective   protocol.LocalLimits
 	state       persistedQuota
 	corrupt     bool
@@ -99,7 +100,6 @@ func NewGuardWithOptions(dataDir string, local protocol.LocalLimits, opts Option
 		filePath:       filepath.Join(dataDir, "quota.json"),
 		bootID:         protocol.RandomHex(16),
 		overheadFactor: clampOverheadFactor(opts.OverheadFactor),
-		local:          local,
 		location:       time.UTC,
 		effective:      local,
 		state: persistedQuota{
@@ -190,7 +190,8 @@ func (g *Guard) load() bool {
 	return true
 }
 
-func (g *Guard) saveLocked() error {
+func (g *Guard) saveLocked() (err error) {
+	defer func() { g.dirty = err != nil }()
 	if g.corrupt {
 		return ErrQuotaCorrupt
 	}
@@ -311,50 +312,33 @@ func (g *Guard) rebuildLimiterLocked() {
 	}
 	burst := max(int(burstFloat), protocol.ChunkSize*2)
 	g.sendLimiter = rate.NewLimiter(rate.Limit(bytesPerSec), burst)
-	g.recvLimiter = rate.NewLimiter(rate.Limit(bytesPerSec), burst)
+	g.recvLimiter = g.sendLimiter
 }
 
-// ApplyRemote merges remote effective limits while NEVER relaxing local hard protection ceilings.
-func (g *Guard) ApplyRemote(remote protocol.LocalLimits) {
+// ApplyRemote replaces the entire managed budget, never the accumulated usage.
+func (g *Guard) ApplyRemote(remote protocol.LocalLimits) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	eff := g.local
-	if remote.MinTaskIntervalSec > eff.MinTaskIntervalSec {
-		eff.MinTaskIntervalSec = remote.MinTaskIntervalSec
-	}
-	if remote.LimitPerTaskBytes > 0 && (eff.LimitPerTaskBytes == 0 || remote.LimitPerTaskBytes < eff.LimitPerTaskBytes) {
-		eff.LimitPerTaskBytes = remote.LimitPerTaskBytes
-	}
-	if remote.LimitDailyBytes > 0 && (eff.LimitDailyBytes == 0 || remote.LimitDailyBytes < eff.LimitDailyBytes) {
-		eff.LimitDailyBytes = remote.LimitDailyBytes
-	}
-	if remote.LimitMonthlyBytes > 0 && (eff.LimitMonthlyBytes == 0 || remote.LimitMonthlyBytes < eff.LimitMonthlyBytes) {
-		eff.LimitMonthlyBytes = remote.LimitMonthlyBytes
-	}
-	if remote.BandwidthThresholdMbps > 0 && (eff.BandwidthThresholdMbps == 0 || remote.BandwidthThresholdMbps < eff.BandwidthThresholdMbps) {
-		eff.BandwidthThresholdMbps = remote.BandwidthThresholdMbps
-	}
-	if remote.MonthlyResetDay >= 1 && remote.MonthlyResetDay <= 28 {
-		eff.MonthlyResetDay = remote.MonthlyResetDay
+	if g.corrupt {
+		return ErrQuotaCorrupt
 	}
 	if remote.QuotaTimezone != "" {
-		if loc, err := time.LoadLocation(remote.QuotaTimezone); err == nil {
-			g.location = loc
-			eff.QuotaTimezone = remote.QuotaTimezone
-		} else {
-			log.Printf("[quota] invalid remote billing timezone %q (%v); keeping %s", remote.QuotaTimezone, err, g.location.String())
+		loc, err := time.LoadLocation(remote.QuotaTimezone)
+		if err != nil {
+			return err
 		}
+		g.location = loc
 	}
-	g.effective = eff
+	old := g.effective
+	g.effective = remote
+	g.state.Limits = remote
 	g.state.QuotaTimezone = g.location.String()
-	g.state.ResetDay = eff.MonthlyResetDay
-	if !g.corrupt {
-		g.refreshBucketsLocked(time.Now().UTC())
-		if err := g.saveLocked(); err != nil {
-			log.Printf("[quota] failed to persist remote quota config: %v", err)
-		}
+	g.state.ResetDay = remote.MonthlyResetDay
+	g.refreshBucketsLocked(time.Now().UTC())
+	if old.BandwidthThresholdMbps != remote.BandwidthThresholdMbps {
+		g.rebuildLimiterLocked()
 	}
-	g.rebuildLimiterLocked()
+	return g.saveLocked()
 }
 
 // AllowTask checks whether a task of totalBytes fits inside remaining daily/monthly/per-task hard limits (including active reservations).
@@ -379,10 +363,13 @@ func fitsWithinCap(limit, used, reserved, want uint64) bool {
 }
 
 func (g *Guard) canFitLocked(totalBytes uint64) bool {
-	if g.corrupt {
+	if g.corrupt || g.dirty {
 		return false
 	}
 	g.refreshBucketsLocked(time.Now().UTC())
+	if g.dirty {
+		return false
+	}
 	if g.effective.LimitPerTaskBytes > 0 && totalBytes > g.effective.LimitPerTaskBytes {
 		return false
 	}
@@ -430,6 +417,9 @@ func (g *Guard) SettleTask(taskID string, actualBytes uint64) error {
 		return ErrQuotaCorrupt
 	}
 	g.refreshBucketsLocked(time.Now().UTC())
+	if _, reserved := g.state.Reserved[taskID]; !reserved {
+		return nil
+	}
 	delete(g.state.Reserved, taskID)
 	g.markAccountedLocked(taskID)
 	billable := applyOverhead(actualBytes, g.overheadFactor)
@@ -479,7 +469,7 @@ func (g *Guard) WaitBandwidth(ctx context.Context, n int) error {
 	return g.WaitSendBandwidth(ctx, n)
 }
 
-// WaitSendBandwidth throttles outbound transfer bytes independently from inbound transfers (full-duplex R7).
+// The send and receive paths draw from the same node-wide bandwidth budget.
 func (g *Guard) WaitSendBandwidth(ctx context.Context, n int) error {
 	g.mu.Lock()
 	lim := g.sendLimiter
@@ -490,7 +480,7 @@ func (g *Guard) WaitSendBandwidth(ctx context.Context, n int) error {
 	return lim.WaitN(ctx, n)
 }
 
-// WaitRecvBandwidth throttles inbound transfer bytes independently from outbound transfers (full-duplex R7).
+// WaitRecvBandwidth shares the outbound limiter.
 func (g *Guard) WaitRecvBandwidth(ctx context.Context, n int) error {
 	g.mu.Lock()
 	lim := g.recvLimiter
@@ -516,10 +506,13 @@ func (g *Guard) snapshot(heartbeat bool) (usedDaily, usedMonthly, remDaily, remM
 	if heartbeat {
 		details = &protocol.QuotaSnapshot{OverheadBPS: uint64(math.Round(g.overheadFactor * protocol.QuotaBaseBPS))}
 	}
-	if g.corrupt {
+	if g.corrupt || (g.dirty && g.saveLocked() != nil) {
 		return g.state.UsedDaily, g.state.UsedMonthly, 0, 0, true, details
 	}
 	g.refreshBucketsLocked(time.Now().UTC())
+	if g.dirty {
+		return g.state.UsedDaily, g.state.UsedMonthly, 0, 0, true, details
+	}
 	reserved := g.reservedTotalLocked()
 	usedDaily = satAddU64(g.state.UsedDaily, reserved)
 	usedMonthly = satAddU64(g.state.UsedMonthly, reserved)

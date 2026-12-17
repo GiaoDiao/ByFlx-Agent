@@ -3,24 +3,12 @@
 .SYNOPSIS
   ByFlx Agent — Official Hardened Windows Installer & Upgrader (byflx.com · §6.4 / §8.5)
 .DESCRIPTION
-  Keyless auto-registration is disabled. For a new installation, register at https://byflx.com
-  first to obtain your 32-character access key and supply it via -Key (or BYFLX_KEY).
-.EXAMPLE
-  irm https://github.com/GiaoDiao/ByFlx-Agent/releases/latest/download/install-agent.ps1 -OutFile install-agent.ps1
-  .\install-agent.ps1 -Server "wss://edge.byflx.com/ws/agent" -Key "<32_CHAR_BYFLX_KEY>" -Port 49152 -OpenFirewall
+  Copy the one-use installation command from the console.
 #>
 param(
   [string]$Server = $(if ($env:SERVER_URL) { $env:SERVER_URL } else { "wss://edge.byflx.com/ws/agent" }),
-  [string]$Key = $(if ($env:BYFLX_KEY) { $env:BYFLX_KEY } else { $env:FLUX_KEY }),
-  [int]$Port = $(if ($env:LISTEN_PORT) { [int]$env:LISTEN_PORT } else { 49152 }),
-  [int]$AdvertisePort = $(if ($env:ADVERTISE_PORT) { [int]$env:ADVERTISE_PORT } else { 0 }),
-  [double]$DailyGB = $(if ($env:DAILY_LIMIT_GB) { [double]::Parse($env:DAILY_LIMIT_GB, [System.Globalization.CultureInfo]::InvariantCulture) } else { 3 }),
-  [double]$MonthlyGB = $(if ($env:MONTHLY_LIMIT_GB) { [double]::Parse($env:MONTHLY_LIMIT_GB, [System.Globalization.CultureInfo]::InvariantCulture) } else { 60 }),
-  [int]$PerTaskMB = $(if ($env:PER_TASK_LIMIT_MB) { [int]$env:PER_TASK_LIMIT_MB } else { 50 }),
-  [int]$MaxBwMbps = $(if ($env:MAX_BANDWIDTH_MBPS) { [int]$env:MAX_BANDWIDTH_MBPS } else { 20 }),
-  [int]$MinInterval = $(if ($env:MIN_INTERVAL_SEC) { [int]$env:MIN_INTERVAL_SEC } else { 10 }),
-  [int]$ResetDay = $(if ($env:MONTHLY_RESET_DAY) { [int]$env:MONTHLY_RESET_DAY } else { 1 }),
-  [ValidateSet("even", "burst")][string]$PaceMode = $(if ($env:PACE_MODE) { $env:PACE_MODE.ToLowerInvariant() } else { "burst" }),
+  [string]$Ticket = "",
+  [string]$ReleaseBase = "",
   [string]$TlsCert = $(if ($env:TLS_CERT_FILE) { $env:TLS_CERT_FILE } else { "" }),
   [string]$TlsKey = $(if ($env:TLS_KEY_FILE) { $env:TLS_KEY_FILE } else { "" }),
   [string]$Repo = $(if ($env:BYFLX_GITHUB_REPO) { $env:BYFLX_GITHUB_REPO } else { "__BYFLX_GITHUB_REPO__" }),
@@ -30,9 +18,7 @@ param(
   [string]$ReleasePubKey2 = $(if ($env:BYFLX_RELEASE_PUBKEY_2_HEX) { $env:BYFLX_RELEASE_PUBKEY_2_HEX } else { "__BYFLX_RELEASE_PUBKEY_2_HEX__" }),
   [string]$InstallDir = "$env:ProgramData\ByFlx\bin",
   [string]$DataDir = $(if ($env:DATA_DIR) { $env:DATA_DIR } else { "$env:ProgramData\ByFlx\data" }),
-  [switch]$ExplicitLimits,
   [switch]$Dev,
-  [switch]$OpenFirewall,
   [switch]$NoRemoteUpgrade,
   [switch]$Upgrade,
   [switch]$Uninstall,
@@ -107,15 +93,8 @@ function Assert-SafePurgePath([string]$PathToCheck, [string]$Label) {
   return $full
 }
 
-function Test-ByFlxKeyFormat([string]$Candidate) {
-  if ($Candidate -notmatch '^[A-Za-z0-9]{32}$') { return $false }
-  $lower = $Candidate.ToLowerInvariant()
-  foreach ($ch in @('b', 'y', 'f', 'l', 'x')) {
-    if ($lower.IndexOf($ch) -lt 0) { return $false }
-  }
-  return $true
-}
-
+Assert-SafeParam -Name "ReleaseBase" -Value $ReleaseBase
+if ($ReleaseBase -and $ReleaseBase -notmatch '^https://' -and !($Dev -and $ReleaseBase -match '^http://(localhost|127\.0\.0\.1|\[::1\])(:[0-9]+)?/')) { throw 'ReleaseBase must use HTTPS.' }
 Assert-SafeParam -Name "Server" -Value $Server
 Assert-SafeParam -Name "Repo" -Value $Repo
 Assert-SafeParam -Name "Version" -Value $Version
@@ -161,27 +140,6 @@ $DataDir = Get-NormalizedTaskPath $DataDir
 $TlsCert = Get-NormalizedTaskPath $TlsCert
 $TlsKey = Get-NormalizedTaskPath $TlsKey
 $BinPath = Join-Path $InstallDir "byflx-agent.exe"
-
-if ($DailyGB -lt 0) { throw "DailyGB must be >= 0 (0 = unlimited)." }
-if ($MonthlyGB -lt 0) { throw "MonthlyGB must be >= 0 (0 = unlimited)." }
-if ($PerTaskMB -lt 1) { throw "PerTaskMB must be >= 1." }
-if ($MaxBwMbps -lt 0) { throw "MaxBwMbps must be >= 0 (0 = unlimited)." }
-if ($MinInterval -lt 0) { throw "MinInterval must be >= 0." }
-if ($ResetDay -lt 1 -or $ResetDay -gt 28) { throw "ResetDay must be between 1 and 28." }
-
-if ($AdvertisePort -lt 0 -or ($AdvertisePort -gt 0 -and ($AdvertisePort -lt 1024 -or $AdvertisePort -gt 65535))) {
-  throw "AdvertisePort must be 0 (inherit -Port) or between 1024 and 65535."
-}
-if ($Port -eq 0) {
-  if ($PSBoundParameters.ContainsKey("AdvertisePort") -and $AdvertisePort -ne 0) {
-    Write-Warn "-Port 0 (NAT mode) overrides -AdvertisePort $AdvertisePort -> 0."
-  }
-  $AdvertisePort = 0
-} elseif ($PSBoundParameters.ContainsKey("Port") -and -not $PSBoundParameters.ContainsKey("AdvertisePort")) {
-  $AdvertisePort = $Port
-} elseif ($AdvertisePort -eq 0) {
-  $AdvertisePort = $Port
-}
 
 function Stop-ByFlxAgent {
   if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
@@ -243,42 +201,23 @@ if (-not $Upgrade) {
   }
 }
 if (-not $Upgrade) {
-  $TrimmedKey = if ($null -ne $Key) { $Key.Trim() } else { "" }
-  $ExistingKeyPath = Join-Path $DataDir "access.key"
-  if (-not [string]::IsNullOrWhiteSpace($TrimmedKey)) {
-    if (-not (Test-ByFlxKeyFormat $TrimmedKey)) {
-      throw "Invalid -Key / BYFLX_KEY: expected a 32-character alphanumeric ByFlx access key registered at https://byflx.com."
-    }
-    $Key = $TrimmedKey
-  } else {
-    $ExistingKey = ""
-    if (Test-Path $ExistingKeyPath) {
-      $RawExistingKey = Get-Content -Path $ExistingKeyPath -Raw -ErrorAction SilentlyContinue
-      if ($null -ne $RawExistingKey) { $ExistingKey = $RawExistingKey.Trim() }
-    }
-    if ([string]::IsNullOrWhiteSpace($ExistingKey)) {
-      throw "Missing required -Key (or BYFLX_KEY). Keyless auto-registration is disabled. Please register at https://byflx.com first to obtain your 32-character access key, then re-run with -Key '<32_CHAR_BYFLX_KEY>'."
-    }
-    if (-not (Test-ByFlxKeyFormat $ExistingKey)) {
-      throw "Existing $ExistingKeyPath is invalid. Please pass a valid 32-character -Key registered at https://byflx.com."
-    }
-    Write-Info "Reusing existing access key from $ExistingKeyPath."
+  if ($Ticket -cnotmatch '^bt1_[a-f0-9]{64}$' -and ($Ticket -or !(Test-Path -LiteralPath (Join-Path $DataDir 'fluxnet.key')))) {
+    throw 'Copy a fresh installation command from the console.'
   }
-}
-if ($Port -ne 0 -and ($Port -lt 1024 -or $Port -gt 65535)) {
-  throw "Port must be 0 (NAT mode) or between 1024 and 65535."
 }
 
 New-Item -ItemType Directory -Force -Path $InstallDir, $DataDir | Out-Null
 
-# Immediately strip inherited BUILTIN\Users permissions on $DataDir BEFORE writing access.key (eliminates TOCTOU, AGENT-09)
+# Restrict the data directory before writing the one-time ticket.
 # Locale-independent well-known SIDs: *S-1-5-19 = LocalService, *S-1-5-32-544 = Administrators, *S-1-5-18 = SYSTEM
 icacls $DataDir /inheritance:r /grant:r "*S-1-5-19:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" /Q | Out-Null
 if ($LASTEXITCODE -ne 0) {
   throw "Failed to harden ACL on $DataDir via icacls."
 }
 
-$BaseUrl = if ($Version -eq "latest") {
+$BaseUrl = if ($ReleaseBase) {
+  $ReleaseBase.TrimEnd('/')
+} elseif ($Version -eq "latest") {
   "https://github.com/$Repo/releases/latest/download"
 } else {
   "https://github.com/$Repo/releases/download/$Version"
@@ -305,10 +244,24 @@ try {
   $SigPath = Join-Path $TmpDir "manifest.json.sig"
 
   Write-Info "Downloading $Asset from $Repo ($Version)..."
-  Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/$Asset" -OutFile $ZipPath
-  Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/SHA256SUMS" -OutFile $SumsPath
-  try { Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/manifest.json" -OutFile $ManifestPath } catch {}
-  try { Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/manifest.json.sig" -OutFile $SigPath } catch {}
+  function Get-InstallFile([string]$Name, [string]$Destination) {
+    for ($attempt=1; $attempt -le 3; $attempt++) {
+      try {
+        Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/$Name" -OutFile $Destination -TimeoutSec 45
+        return
+      } catch {
+        if ($attempt -eq 3) { throw }
+        Start-Sleep -Seconds $attempt
+      }
+    }
+  }
+  Get-InstallFile $Asset $ZipPath
+  if ($ReleasePubKey -or $ReleasePubKey2) {
+    Get-InstallFile 'manifest.json' $ManifestPath
+    Get-InstallFile 'manifest.json.sig' $SigPath
+  } else {
+    Get-InstallFile 'SHA256SUMS' $SumsPath
+  }
 
 function Test-Ed25519SignatureNative([byte[]]$PubKeyBytes, [byte[]]$MessageBytes, [byte[]]$SigBytes) {
   if (-not ("ByFlx.Ed25519Verifier" -as [type])) {
@@ -595,11 +548,6 @@ function Join-ByteArrays([byte[]]$First, [byte[]]$Second) {
 }
 
 if ($Upgrade) {
-  $configKeys = @("Server", "Key", "Port", "AdvertisePort", "DailyGB", "MonthlyGB", "PerTaskMB", "MaxBwMbps", "MinInterval", "ResetDay", "PaceMode", "TlsCert", "TlsKey", "Dev", "ExplicitLimits", "NoRemoteUpgrade", "OpenFirewall")
-  $passedConfigKeys = @($configKeys | Where-Object { $PSBoundParameters.ContainsKey($_) })
-  if ($passedConfigKeys.Count -gt 0) {
-    Write-Warn "-Upgrade only upgrades the binary in-place; config parameters ($($passedConfigKeys -join ', ')) are not applied to the existing scheduled task. Re-run without -Upgrade to update configuration."
-  }
   if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
     Start-ScheduledTask -TaskName $TaskName
     Write-Info "Restarted scheduled task $TaskName."
@@ -609,22 +557,14 @@ if ($Upgrade) {
   exit 0
 }
 
-if ($OpenFirewall -and $Port -gt 0) {
-  Remove-NetFirewallRule -DisplayName $FwRuleName -ErrorAction SilentlyContinue
-  New-NetFirewallRule -DisplayName $FwRuleName -Direction Inbound -Protocol TCP -LocalPort $Port -Action Allow | Out-Null
-  Write-Info "Opened Windows Firewall inbound TCP port $Port."
-}
-
 $AllowRemote = if ($NoRemoteUpgrade) { "false" } else { "true" }
-# Persist BYFLX_KEY to restricted access.key inside already-hardened $DataDir (zero TOCTOU, zero BUILTIN\Users access)
-if (-not [string]::IsNullOrWhiteSpace($Key)) {
-  $AccessKeyPath = Join-Path $DataDir "access.key"
-  Set-Content -Path $AccessKeyPath -Value $Key.Trim() -Encoding ASCII -NoNewline
-  icacls $AccessKeyPath /inheritance:r /grant:r "*S-1-5-19:(R,W)" "*S-1-5-32-544:(F)" "*S-1-5-18:(F)" /Q | Out-Null
-  if ($LASTEXITCODE -ne 0) {
-    throw "Failed to harden ACL on $AccessKeyPath via icacls."
-  }
+if ($Ticket) {
+  $TempTicket = Join-Path $DataDir ([IO.Path]::GetRandomFileName())
+  [IO.File]::WriteAllText($TempTicket,$Ticket,[Text.Encoding]::ASCII)
+  Move-Item -LiteralPath $TempTicket -Destination (Join-Path $DataDir 'install.ticket') -Force
 }
+$StatusFile = Join-Path $DataDir 'status.json'
+Remove-Item -LiteralPath $StatusFile -Force -ErrorAction SilentlyContinue
 
 # Remove any legacy Windows SCM service that could fail with Error 1053
 if (Get-Service -Name $LegacyServiceName -ErrorAction SilentlyContinue) {
@@ -648,39 +588,11 @@ if (Test-Path "Registry::HKEY_USERS\S-1-5-19\Environment") {
   Set-ItemProperty -Path "Registry::HKEY_USERS\S-1-5-19\Environment" -Name "GOMEMLIMIT" -Value "140MiB" -Type String
 }
 
-# Format all numeric/float arguments using InvariantCulture so non-English locales (e.g. de-DE/fr-FR) never emit comma decimals
-$InvCulture = [System.Globalization.CultureInfo]::InvariantCulture
-$PortStr = $Port.ToString($InvCulture)
-$AdvertisePortStr = $AdvertisePort.ToString($InvCulture)
-$DailyGBStr = $DailyGB.ToString($InvCulture)
-$MonthlyGBStr = $MonthlyGB.ToString($InvCulture)
-$PerTaskMBStr = $PerTaskMB.ToString($InvCulture)
-$MaxBwMbpsStr = $MaxBwMbps.ToString($InvCulture)
-$MinIntervalStr = $MinInterval.ToString($InvCulture)
-$ResetDayStr = $ResetDay.ToString($InvCulture)
-
-$HasExplicitLimits = $ExplicitLimits.IsPresent -or
-  $PSBoundParameters.ContainsKey("DailyGB") -or
-  $PSBoundParameters.ContainsKey("MonthlyGB") -or
-  $PSBoundParameters.ContainsKey("PerTaskMB") -or
-  $PSBoundParameters.ContainsKey("MaxBwMbps") -or
-  $PSBoundParameters.ContainsKey("MinInterval") -or
-  $PSBoundParameters.ContainsKey("ResetDay") -or
-  $PSBoundParameters.ContainsKey("PaceMode")
-
 $ArgParts = @(
+  "-managed",
   "-server `"$Server`"",
-  "-port $PortStr",
-  "-advertise-port $AdvertisePortStr",
   "-data-dir $(ConvertTo-QuotedTaskPath $DataDir)",
   "-github-repo `"$Repo`"",
-  "-daily-gb $DailyGBStr",
-  "-monthly-gb $MonthlyGBStr",
-  "-per-task-mb $PerTaskMBStr",
-  "-max-bw-mbps $MaxBwMbpsStr",
-  "-min-interval $MinIntervalStr",
-  "-reset-day $ResetDayStr",
-  "-pace-mode $PaceMode",
   "-allow-remote-upgrade=$AllowRemote"
 )
 if (-not [string]::IsNullOrWhiteSpace($TlsCert)) {
@@ -688,9 +600,6 @@ if (-not [string]::IsNullOrWhiteSpace($TlsCert)) {
 }
 if (-not [string]::IsNullOrWhiteSpace($TlsKey)) {
   $ArgParts += "-tls-key $(ConvertTo-QuotedTaskPath $TlsKey)"
-}
-if ($HasExplicitLimits) {
-  $ArgParts += "-explicit-limits"
 }
 $ArgList = $ArgParts -join " "
 if ($Dev) { $ArgList += " -dev" }
@@ -709,4 +618,17 @@ if ($TaskState -ne "Running") {
   throw "ByFlx Agent scheduled task failed to enter Running state (current state: $TaskState)."
 }
 Write-Info "ByFlx Agent scheduled task registered and running under NT AUTHORITY\LocalService."
-Write-Warn "Ensure your cloud security group allows inbound TCP port $AdvertisePort (otherwise node operates in NAT mode)."
+for ($i=0; $i -lt 30; $i++) {
+  if (Test-Path -LiteralPath $StatusFile) {
+    $state = $null
+    try {
+      $state = Get-Content -LiteralPath $StatusFile -Raw | ConvertFrom-Json
+      if ($state.online) { Write-Info "Connected ($($state.reachability))."; return }
+    } catch { Write-Verbose 'Waiting for status refresh.' }
+    if ($state -and $state.state -eq 'rejected') {
+      throw "Agent access rejected ($($state.rejection_code)). Check account access and copy a new installation command."
+    }
+  }
+  Start-Sleep -Seconds 1
+}
+Write-Warn 'Installed; connection not confirmed. Check the console or Agent logs.'

@@ -513,4 +513,10 @@ func TestHotPortSwitchRebindListener(t *testing.T) {
 	if p, err := engB.RebindListener(0); err != nil || p != 0 {
 		t.Fatalf("RebindListener(0) failed: p=%d err=%v", p, err)
 	}
+	if _, err := engB.RebindListener(port1); err != nil {
+		t.Fatal(err)
+	}
+	if addr := engB.ln.Addr().(*net.TCPAddr); !addr.IP.IsLoopback() {
+		t.Fatalf("NAT round trip widened listener to %s", addr)
+	}
 }

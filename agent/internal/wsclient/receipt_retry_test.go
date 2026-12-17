@@ -3,11 +3,27 @@ package wsclient
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"fluxnet/pkg/protocol"
 )
+
+func TestDamagedReceiptsAreNotOverwritten(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, pendingReceiptsFilename)
+	if err := os.WriteFile(path, []byte("["), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c := NewClient(Config{DataDir: dir}, nil, nil, nil)
+	c.enqueuePendingReceipt(protocol.ReceiptSubmitPayload{TaskID: "test"})
+	raw, err := os.ReadFile(path)
+	if err != nil || string(raw) != "[" || !c.receiptsBlocked.Load() {
+		t.Fatal("damaged queue was overwritten or did not block dispatch")
+	}
+}
 
 func TestPendingReceiptRetriesUntilConfirmed(t *testing.T) {
 	c := NewClient(Config{DataDir: t.TempDir()}, nil, nil, nil)
