@@ -394,7 +394,7 @@ func (c *Client) Run(ctx context.Context) error {
 		}
 		attempt++
 		if err != nil {
-			log.Printf("[agent %s] disconnected: %v (retrying in %s, attempt=%d)", shortID(c.id.NodeID), err, wait.Round(time.Millisecond), attempt)
+			log.Printf("[agent %s] disconnected: %s (retrying in %s, attempt=%d)", shortID(c.id.NodeID), networkReason(err), wait.Round(time.Millisecond), attempt)
 		}
 		select {
 		case <-time.After(wait):
@@ -769,10 +769,10 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 				}
 
 				if ack.PortError != "" {
-					log.Printf("[agent %s] WARNING: port rejected by platform policy (%s); running in NAT mode", c.id.NodeID[:8], ack.PortError)
+					log.Printf("[agent %s] WARNING: port rejected by platform policy; running in NAT mode", c.id.NodeID[:8])
 				}
-				log.Printf("[agent %s] online as %s (%s, reach=%s, stack=%s, mode=%s)",
-					shortID(ack.NodeID), ack.AccountAlias, ack.GeoLabel, ack.Reachability, c.cfg.IPStack, c.cfg.InstallMode)
+				log.Printf("[agent %s] online (reach=%s, stack=%s, mode=%s)",
+					shortID(c.id.NodeID), reachabilityLabel(ack.Reachability), c.cfg.IPStack, c.cfg.InstallMode)
 				if firstAuth {
 					c.queueHeartbeat(sendCh)
 					go c.retryPendingReceipts(sessCtx, sendCh)
@@ -837,7 +837,7 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 					c.stateMu.Unlock()
 					c.writeStatus(true)
 				}
-				log.Printf("[agent %s] endpoint secret rotation ack v%d (ok=%v, reach=%s)", c.id.NodeID[:8], ack.SecretVersion, ack.OK, ack.Reachability)
+				log.Printf("[agent %s] endpoint secret rotation ack v%d (ok=%v, reach=%s)", c.id.NodeID[:8], ack.SecretVersion, ack.OK, reachabilityLabel(ack.Reachability))
 			}
 
 		case "upgrade_push":
@@ -849,12 +849,6 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 		case "kick_blocked":
 			var kick protocol.KickBlockedPayload
 			_ = json.Unmarshal(env.Payload, &kick)
-			if kick.Code == "REGION_BLOCKED" || kick.Code == "403_REGION_BLOCKED" {
-				log.Printf("[agent %s] REGION_BLOCKED: 当前网络所在地区暂不支持接入（%s） / Current network region is not supported (%s) — stopping auto-reconnect",
-					c.id.NodeID[:8], kick.Reason, kick.Code)
-			} else {
-				log.Printf("[agent %s] KICKED (%s): %s — stopping auto-reconnect", c.id.NodeID[:8], kick.Code, kick.Reason)
-			}
 			return true, false, c.reject(kick.Code, kick.Reason)
 
 		case "error":
@@ -863,11 +857,14 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 				Message string `json:"message"`
 			}
 			if json.Unmarshal(env.Payload, &rejected) == nil && (strings.HasPrefix(rejected.Code, "401_") || strings.HasPrefix(rejected.Code, "403_")) {
-				log.Printf("[agent %s] authentication rejected (%s): %s — stopping auto-reconnect",
-					shortID(c.id.NodeID), rejected.Code, rejected.Message)
 				return true, false, c.reject(rejected.Code, rejected.Message)
 			}
-			log.Printf("[agent %s] server error: %s", shortID(c.id.NodeID), string(env.Payload))
+			switch rejected.Code {
+			case "400_BAD_AUTH", "400_BAD_KEY", "500_NODE_UPSERT":
+			default:
+				rejected.Code = "CONTROL_ERROR"
+			}
+			log.Printf("[agent %s] server error: %s", shortID(c.id.NodeID), rejected.Code)
 
 		case "receipt_ack":
 			var ack protocol.ReceiptAckPayload
@@ -876,7 +873,7 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 				if ack.OK {
 					log.Printf("[agent %s] receipt verified task=%s… rewards=(A:%s, B:%s uFlux)", c.id.NodeID[:8], shortID(ack.TaskID), ack.SenderReward, ack.ReceiverReward)
 				} else if !ack.Retryable {
-					log.Printf("[agent %s] receipt rejected task=%s… err=%s", c.id.NodeID[:8], shortID(ack.TaskID), ack.Error)
+					log.Printf("[agent %s] receipt rejected task=%s… err=%s", c.id.NodeID[:8], shortID(ack.TaskID), receiptReason(ack.Error))
 				}
 			}
 
@@ -1051,8 +1048,8 @@ func (c *Client) handleHotPortSwitch(ctx context.Context, sendCh chan<- []byte, 
 	if targetPort != curListen {
 		p, err := c.transport.RebindListener(targetPort)
 		if err != nil {
-			bindErrStr = err.Error()
-			log.Printf("[agent %s] hot port switch to :%d failed (keeping :%d): %v", c.id.NodeID[:8], targetPort, curListen, err)
+			bindErrStr = networkReason(err)
+			log.Printf("[agent %s] hot port switch to :%d failed (keeping :%d): %s", c.id.NodeID[:8], targetPort, curListen, bindErrStr)
 		} else {
 			actualPort = p
 			if targetAdvPort == nil {
@@ -1101,7 +1098,7 @@ func (c *Client) handleTask(ctx, taskCtx context.Context, assign protocol.TaskAs
 		if errors.Is(taskCtx.Err(), context.Canceled) {
 			return
 		}
-		log.Printf("[agent %s] task %s (%s) failed: %v", c.id.NodeID[:8], shortID(assign.Token.TaskID), assign.Role, res.Err)
+		log.Printf("[agent %s] task %s (%s) failed: stage=%s reason=%s", shortID(c.id.NodeID), shortID(res.TaskID), assign.Role, res.Stage, networkReason(res.Err))
 		failMsg, _ := protocol.MarshalEnvelope("task_failed", protocol.TaskDiagnosticPayload{
 			TaskID: res.TaskID, Stage: res.Stage, Telemetry: res.Telemetry,
 		})

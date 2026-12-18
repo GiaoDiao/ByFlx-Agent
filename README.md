@@ -30,6 +30,8 @@ Official public release repository for **ByFlx Agent** (`byflx.com`) — lightwe
 
 ### 查看状态与管理
 
+Agent 通过 P2P 直连进行传输，连接双方的操作系统和网络管理员可以看到对端地址。常规任务失败日志仅记录任务标识、角色、失败阶段和原因类别；入站拒绝按地址族和原因汇总，不列出网段。`status.json` 仅供运行用户和系统管理员读取。机器所有者仍可使用 `./agent logs`（Docker 或 systemd）查看服务事件和安全告警。更新不会清理历史日志。
+
 安装目录为 `/opt/byflx`。进入该目录后执行 `./agent status` 查看状态，`./agent restart` 重启，`./agent upgrade` 升级。`./agent uninstall` 保留配置及身份；`./agent purge` 会删除节点数据。安装退出码 `0` 表示已确认上线，`2` 表示服务已安装但尚未确认上线，其他非零值请查看错误提示。票据失效时重新从控制台复制命令。
 
 ## 远程自升级与离线验签 / Remote Self-Upgrade & Verification

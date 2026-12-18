@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"fluxnet/pkg/protocol"
 )
 
 const statusFilename = "status.json"
@@ -41,6 +43,11 @@ func WriteStatusSnapshot(dataDir string, st StatusSnapshot) {
 		return
 	}
 	st.UpdatedAt = time.Now().UTC()
+	st.Reachability = reachabilityLabel(st.Reachability)
+	st.ProbeError = protocol.ProbeDiagnostic(st.ProbeError)
+	if st.PortError != "" && st.PortError != "PORT_NOT_ALLOWED" {
+		st.PortError = "PORT_ERROR"
+	}
 	raw, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return
@@ -54,7 +61,7 @@ func WriteStatusSnapshot(dataDir string, st StatusSnapshot) {
 	defer os.Remove(tmpName)
 	_, err = tmp.Write(raw)
 	if errors.Join(err, tmp.Close()) == nil {
-		_ = os.Chmod(tmpName, 0o644)
+		// Keep CreateTemp's owner-only permissions for local diagnostics.
 		_ = os.Rename(tmpName, filepath.Join(dataDir, statusFilename))
 	}
 }

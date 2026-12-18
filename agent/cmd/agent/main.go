@@ -26,7 +26,7 @@ import (
 
 // Injected via -ldflags in .github/workflows/release-agent.yml
 var (
-	Version           = "1.8.5-dev"
+	Version           = "1.8.6-dev"
 	GitCommit         = "local"
 	BuildTime         = ""
 	DefaultGitHubRepo = "GiaoDiao/ByFlx-Agent"
@@ -202,6 +202,8 @@ func main() {
 				<-ctx.Done()
 				return
 			}
+			// The reason code was logged above. The remote message may contain private data.
+			os.Exit(1)
 		}
 		log.Fatalf("[agent %s] exited: %v", id.NodeID[:8], err)
 	}

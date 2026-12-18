@@ -10,6 +10,16 @@ import (
 	"fluxnet/pkg/protocol"
 )
 
+func TestRejectionSummaryUsesFamilyNotSubnet(t *testing.T) {
+	eng := NewEngine(nil, nil, "")
+	eng.recordFailure("192.0.2.14", "tls_hs")
+	eng.recordFailure("::ffff:198.51.100.2", "tls_hs")
+	eng.recordFailure("2001:db8::1", "rate_limit")
+	if len(eng.failAgg) != 2 || eng.failAgg["ipv4|tls_hs"] != 2 || eng.failAgg["ipv6|rate_limit"] != 1 {
+		t.Fatal("expected rejection counts grouped only by address family and reason")
+	}
+}
+
 func TestExecuteTaskFailsClosedWithoutCoordinatorPubKey(t *testing.T) {
 	dir := t.TempDir()
 	id, err := identity.LoadOrCreate(dir)

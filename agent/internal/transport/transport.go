@@ -503,23 +503,20 @@ func extractRemoteIP(addr net.Addr) string {
 	return host
 }
 
-func maskIPPrefix(ip string) string {
+func addressFamilyLabel(ip string) string {
 	addr, err := netip.ParseAddr(ip)
 	if err != nil {
 		return "unknown"
 	}
-	addr = addr.Unmap()
-	if addr.Is4() {
-		p, _ := addr.Prefix(24)
-		return p.String()
+	if addr.Unmap().Is4() {
+		return "ipv4"
 	}
-	p, _ := addr.Prefix(48)
-	return p.String()
+	return "ipv6"
 }
 
 // recordFailure aggregates rejected inbound connections per minute without logging paths or tokens (§4.6, §11).
 func (e *Engine) recordFailure(remoteIP, stage string) {
-	key := maskIPPrefix(remoteIP) + "|" + stage
+	key := addressFamilyLabel(remoteIP) + "|" + stage
 	now := time.Now()
 	e.failLogMu.Lock()
 	e.failAgg[key]++
