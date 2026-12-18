@@ -14,8 +14,7 @@ fi
 set -euo pipefail
 
 # ==============================================================================
-# ByFlx Agent — Hardened GitHub Releases Installer & Upgrader (byflx.com · v1.8+)
-# Runs as dedicated non-root user with strict systemd sandboxing.
+# ByFlx Agent installer: systemd, OpenRC, launchd or Docker Compose.
 #
 # Copy a single-use installation command from the user console.
 TICKET=""
@@ -59,6 +58,7 @@ TLS_CERT_FILE="${TLS_CERT_FILE:-}"
 TLS_KEY_FILE="${TLS_KEY_FILE:-}"
 ACTION="install"
 DOCKER_MODE=false
+COMPOSE=()
 DOCKER_IMAGE="${BYFLX_AGENT_IMAGE:-}"
 
 DEV_MODE="false"
@@ -73,7 +73,9 @@ err()  { printf "\033[1;31m[ByFlx ERROR]\033[0m %s\n" "$*" >&2; exit 1; }
 
 usage() {
   cat <<'EOF'
-ByFlx Agent Hardened Installer (byflx.com · Non-Root systemd)
+ByFlx Agent: copy the one-time command from the console.
+Auto-detects systemd, OpenRC, launchd or Docker Compose.
+Manage bandwidth, quotas and task limits in the console.
 
 Options:
   --server <wss://...>         Coordinator WSS URL (default: wss://edge.byflx.com/ws/agent)
@@ -89,7 +91,7 @@ Options:
   --data-dir <path>            Persistent data directory (new installs: /opt/byflx/data)
   --no-remote-upgrade          Disable remote upgrade_push commands from Coordinator (keeps /opt/byflx/bin root-owned read-only)
   --docker                     Install or refresh a Docker Compose deployment
-  --docker-image <ref>         Override the default GHCR image (requires --docker)
+  --docker-image <ref>         Image to use if Docker is selected
   --upgrade                    Upgrade binary in-place without overwriting existing config/keys
   --uninstall                  Stop service and remove the program, keeping config and data
   --purge                      Uninstall and permanently delete ALL keys, config, and data
@@ -320,6 +322,7 @@ detect_platform() {
     *) err "Unsupported architecture: $raw_arch. See the release platform table or use --docker on a supported Docker host." ;;
   esac
   if [ "$ARCH" = arm64 ] && [ "$(getconf LONG_BIT 2>/dev/null || true)" = 32 ]; then ARCH=armv7; fi
+  if [ "$ARCH" = amd64 ] && [ "$(getconf LONG_BIT 2>/dev/null || true)" = 32 ]; then ARCH=386; fi
   if [ "$OS" = "darwin" ] && [[ "$ARCH" != "amd64" && "$ARCH" != "arm64" ]]; then
     err "Unsupported macOS architecture: $raw_arch."
   fi
@@ -346,6 +349,34 @@ ensure_service_user() {
   fi
 }
 
+ensure_native_tools() {
+  local packages=() tool
+  for tool in tar gzip; do
+    if ! command -v "$tool" >/dev/null 2>&1; then packages+=("$tool"); fi
+  done
+  # LibreSSL and OpenSSL 1.x lack pkeyutl -rawin for Ed25519.
+  if [ -n "$RELEASE_PUBKEY_HEX$RELEASE_PUBKEY_2_HEX" ] &&
+     ! openssl version 2>/dev/null | grep -Eq '^OpenSSL ([3-9]|[1-9][0-9]+)\.' &&
+     ! python3 -c 'import hashlib' >/dev/null 2>&1; then
+    packages+=(python3)
+  fi
+  [ "${#packages[@]}" -gt 0 ] || return 0
+  [ "$OS" = linux ] || err "Install ${packages[*]} and retry."
+  log "Installing missing dependencies: ${packages[*]}"
+  if command -v apk >/dev/null 2>&1; then
+    apk add --no-cache "${packages[@]}"
+  elif command -v apt-get >/dev/null 2>&1; then
+    apt-get update -q
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${packages[@]}"
+  elif command -v dnf >/dev/null 2>&1; then
+    dnf install -y "${packages[@]}"
+  elif command -v yum >/dev/null 2>&1; then
+    yum install -y "${packages[@]}"
+  else
+    err "Install ${packages[*]} and retry."
+  fi
+}
+
 download_file() {
   local url="$1" dest="$2"
   if [ "$DEV_MODE" = true ] && [[ "$url" =~ ^http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?/ ]]; then
@@ -355,7 +386,7 @@ download_file() {
   if command -v curl >/dev/null 2>&1; then
     curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 60 -o "$dest" "$url"
   elif command -v wget >/dev/null 2>&1; then
-    wget -qO "$dest" "$url"
+    wget -T 60 -O "$dest" "$url"
   else
     err "Neither curl nor wget is installed. Install one with your system package manager."
   fi
@@ -603,6 +634,7 @@ wait_for_probe_result() {
     waited=$((waited + 1))
   done
   warn "Installed; connection not confirmed. Check the console or Agent logs."
+  return 2
 }
 
 resolve_install_layout() {
@@ -697,16 +729,48 @@ uninstall_agent() {
   fi
 }
 
+detect_compose() {
+  command -v docker >/dev/null 2>&1 || err "Docker is not installed. Use a host with systemd, OpenRC, launchd or Docker Compose."
+  if docker compose version >/dev/null 2>&1; then
+    COMPOSE=(docker compose)
+  elif command -v docker-compose >/dev/null 2>&1 && docker-compose version >/dev/null 2>&1; then
+    COMPOSE=(docker-compose)
+  else
+    err "Install Docker Compose on this host."
+  fi
+}
+
 docker_agent_compose() {
-  command -v docker >/dev/null 2>&1 || err "Docker with the Compose plugin is required."
-  docker compose version >/dev/null 2>&1 || err "Install the Docker Compose plugin."
-  docker compose --project-name byflx-agent -f "$DOCKER_DIR/compose.yaml" "$@"
+  if [ -z "${COMPOSE[0]:-}" ]; then detect_compose; fi
+  "${COMPOSE[@]}" --project-name byflx-agent -f "$DOCKER_DIR/compose.yaml" "$@"
+}
+
+has_systemd() {
+  [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1
+}
+
+has_openrc() {
+  command -v rc-service >/dev/null 2>&1 && command -v rc-update >/dev/null 2>&1 && [ -x /sbin/openrc-run ]
+}
+
+select_install_mode() {
+  # Never replace an existing identity with a fresh Docker volume on a retry.
+  if [ -f "$DOCKER_DIR/compose.yaml" ]; then
+    DOCKER_MODE=true
+  elif [ -e "$UNIT_PATH" ] || [ -e "$BIN_PATH" ] || [ -f "$CONFIG_DIR/agent.env" ] || [ -e "$DATA_DIR/fluxnet.key" ]; then
+    [ "$DOCKER_MODE" = false ] || err "Native installation found. Keep its original mode to preserve the node identity."
+  elif [ "$DOCKER_MODE" = false ] && [ "$(uname -s)" = Linux ] && [ "$DEV_MODE" = false ]; then
+    if { [ -f /etc/synoinfo.conf ] || [ -f /etc/config/uLinux.conf ]; } && command -v docker >/dev/null 2>&1; then
+      DOCKER_MODE=true
+    elif ! has_systemd && ! has_openrc; then
+      DOCKER_MODE=true
+    fi
+  fi
 }
 
 install_docker_agent() (
   [ ! -e "$UNIT_PATH" ] && [ ! -e "$BIN_PATH" ] || err "Uninstall the native Agent before installing the Docker deployment."
-  command -v docker >/dev/null 2>&1 || err "Install Docker and the Compose plugin first."
-  docker compose version >/dev/null 2>&1 || err "Install the Docker Compose plugin."
+  detect_compose
   [ "$(docker info --format '{{.OSType}}')" = "linux" ] || err "The Agent image requires Linux containers."
   [ "$DEV_MODE" = false ] || err "Use a wss:// coordinator for Docker installation."
   validate_server_url "$SERVER_URL"
@@ -718,7 +782,8 @@ install_docker_agent() (
   mkdir -p -m 0755 "$INSTALL_ROOT"
   mkdir -p -m 0700 "$DOCKER_DIR"
   umask 077
-  local name env_tmp compose_tmp
+  log "Using Docker Compose ($DOCKER_IMAGE)."
+  local env_tmp compose_tmp
   env_tmp="$(mktemp "$DOCKER_DIR/.agent.env.XXXXXXXX")"
   compose_tmp="$(mktemp "$DOCKER_DIR/.compose.XXXXXXXX")"
   trap 'rm -f -- "${env_tmp:-}" "${compose_tmp:-}"' EXIT
@@ -749,8 +814,14 @@ EOF
   mv -f -- "$env_tmp" "$DOCKER_DIR/agent.env"
   mv -f -- "$compose_tmp" "$DOCKER_DIR/compose.yaml"
   install_manager
-  docker_agent_compose stop byflx-agent
-  printf '%s' "$TICKET" | docker_agent_compose run --rm --no-deps -T byflx-agent -prepare-ticket
+  local running
+  running="$(docker_agent_compose ps -q byflx-agent)"
+  if [ -n "$running" ] && [ "$(docker inspect --format '{{.State.Running}}' "$running")" != true ]; then running=''; fi
+  if [ -n "$running" ]; then docker_agent_compose stop byflx-agent; fi
+  if ! printf '%s' "$TICKET" | docker_agent_compose run --rm --no-deps -T byflx-agent -prepare-ticket; then
+    if [ -n "$running" ]; then docker_agent_compose start byflx-agent; fi
+    err "Could not prepare the Docker installation ticket. Check the volume and retry."
+  fi
   docker_agent_compose up -d --force-recreate
   for _ in {1..15}; do
     if check="$(docker_agent_compose exec -T byflx-agent /byflx-agent -healthcheck 2>&1)"; then
@@ -761,6 +832,7 @@ EOF
     sleep 2
   done
   warn "Container installed; connection not confirmed. Check $MANAGER_PATH logs."
+  exit 2
 )
 
 install_manager() (
@@ -768,14 +840,14 @@ install_manager() (
   manager_tmp="$(mktemp "$INSTALL_ROOT/.agent.XXXXXXXX")"
   trap 'rm -f -- "$manager_tmp"' EXIT
   {
-    printf '#!/usr/bin/env bash\nset -euo pipefail\n'
+    printf '#!/usr/bin/env bash\nset -euo pipefail\nCOMPOSE=()\n'
     local name
     for name in INSTALL_ROOT INSTALL_DIR MANAGER_PATH BIN_PATH SYMLINK_PATH SERVICE_NAME UNIT_PATH CONFIG_DIR LEGACY_CONFIG_DIR LEGACY_DATA_DIR SERVICE_USER DOCKER_DIR REPO; do
       printf '%s=%q\n' "$name" "${!name}"
     done
     # Read DATA_DIR from the installed service configuration on uninstall.
     printf 'DATA_DIR=\n'
-    declare -f docker_agent_compose log err reject_unsafe_chars validate_safe_dir require_root resolve_install_layout uninstall_agent
+    declare -f detect_compose docker_agent_compose log err reject_unsafe_chars validate_safe_dir require_root resolve_install_layout uninstall_agent
     cat <<'MANAGER_EOF'
 
 usage() {
@@ -961,6 +1033,7 @@ run_unprivileged_version_check() {
 }
 
 install_binary() (
+  ensure_native_tools
   ensure_service_user
 
   # The parent is root-owned, so the service user cannot replace the bin
@@ -1104,7 +1177,7 @@ write_systemd_service() {
       ;;
   esac
 
-  if [ "$OS" = "linux" ] && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+  if [ "$OS" = "linux" ] && has_systemd; then
     cat > "$UNIT_PATH" <<EOF
 [Unit]
 Description=ByFlx Global Traffic Exchange Agent
@@ -1182,7 +1255,7 @@ EOF
     chmod 0644 "$plist"
     launchctl bootstrap system "$plist"
     wait_for_probe_result
-  elif command -v rc-service >/dev/null; then
+  elif has_openrc; then
     cat > /etc/init.d/byflx-agent <<EOF
 #!/sbin/openrc-run
 command="$BIN_PATH"
@@ -1204,6 +1277,7 @@ EOF
 require_root
 resolve_install_layout
 if [ "$ACTION" = install ]; then
+  select_install_mode
   mkdir -p -m 0755 "$INSTALL_ROOT"
   mkdir "$INSTALL_ROOT/.install-lock" 2>/dev/null || err "Agent installation already running."
   trap 'rmdir "$INSTALL_ROOT/.install-lock" 2>/dev/null || true' EXIT
@@ -1258,9 +1332,10 @@ case "$ACTION" in
     [ -n "$SERVER_URL" ] || err "Missing --server <wss://your-domain/ws/agent> (or SERVER_URL env var)."
     validate_server_url "$SERVER_URL"
     [ -n "$TICKET" ] || [ -f "$DATA_DIR/fluxnet.key" ] || err "Copy an installation command from the console."
-    if [ "$OS" = linux ] && [ ! -d /run/systemd/system ] && ! command -v rc-service >/dev/null; then
-      err "No systemd or OpenRC detected. Use the Docker installer on a supported host."
+    if [ "$OS" = linux ] && ! has_systemd && ! has_openrc; then
+      err "Native installation requires systemd or OpenRC. Existing data has not been changed."
     fi
+    log "Using native Agent ($OS/$ARCH)."
     install_binary
     install_manager
     write_systemd_service

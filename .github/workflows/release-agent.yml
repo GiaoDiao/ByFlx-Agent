@@ -361,32 +361,9 @@ jobs:
           - **Integrity / 完整性**: ${SIG_STATUS}
           - **Release Signing PubKey (\`AGENT_RELEASE_PUBKEY_1\`)**: \`${PUB1:-not-configured}\`
 
-          ### Linux / macOS 一键安装（One-Click Install）
-          \`\`\`bash
-          (
-            if [ "\$(id -u)" -eq 0 ]; then
-              set -- bash
-            else
-              command -v sudo >/dev/null 2>&1 || { echo "Run as root or install sudo." >&2; exit 1; }
-              set -- sudo bash
-            fi
-            installer=\$(mktemp) || exit 1
-            trap 'rm -f -- "\$installer"' EXIT
-            curl -fsSL --proto '=https' --proto-redir '=https' -o "\$installer" \\
-              'https://github.com/${GITHUB_REPO}/releases/latest/download/install-agent.sh' &&
-              "\$@" "\$installer" --server 'wss://edge.byflx.com/ws/agent' \\
-                --ticket '<ONE_TIME_TICKET_FROM_CONSOLE>'
-          )
-          \`\`\`
-
-          ### Windows PowerShell（管理员运行 / Run as Administrator）
-          \`\`\`powershell
-          irm https://github.com/${GITHUB_REPO}/releases/latest/download/install-agent.ps1 -OutFile install-agent.ps1
-          .\install-agent.ps1 -Server "wss://edge.byflx.com/ws/agent" -Ticket "<ONE_TIME_TICKET_FROM_CONSOLE>"
-          \`\`\`
-
-          ### Docker
-          在支持 Linux 容器的 Docker 主机上可直接用 \`docker run\` 安装。容器数据目录为 \`/data\`，Linux 可挂载 \`/opt/byflx/docker/data\` 保存节点身份。[安装命令与管理说明](https://github.com/${GITHUB_REPO}/blob/${VERSION}/README.md#docker)
+          ### 一键安装 / Quick Install
+          从 [ByFlx 控制台](https://byflx.com/console) 复制安装命令，在 Linux、macOS 或 Docker / NAS 宿主机终端执行一次。带宽、流量和任务间隔在主站配置，安装命令请勿分享。
+          Copy the one-time command from the console and run it on the target host. [Installation and management](https://github.com/${GITHUB_REPO}/blob/${VERSION}/README.md).
 
           ### 远程自升级 / Remote Self-Upgrade
           本版本附带 \`manifest.json\`、\`manifest.json.sig\` 与 \`SHA256SUMS\`，支持通过 ByFlx 用户控制台、独立管理后台或本地命令 \`byflx-agent -upgrade\` 自动执行离线 Ed25519 验签、SHA-256 校验与原子热切换升级。
