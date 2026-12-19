@@ -729,13 +729,9 @@ func (e *Engine) dialHashPath(ctx context.Context, assign protocol.TaskAssignPay
 		handshake.Err = err
 		return handshake
 	}
-	hostHeader := assign.PeerAddr
-	if h, _, splitErr := net.SplitHostPort(assign.PeerAddr); splitErr == nil && h != "" {
-		hostHeader = h
-	}
 	reqStr := fmt.Sprintf(
 		"POST %s HTTP/1.1\r\nHost: %s\r\nConnection: Upgrade\r\nUpgrade: %s\r\nX-BT-Token: %s\r\nContent-Length: 0\r\n\r\n",
-		assign.HashPath, hostHeader, protocol.UpgradeProtocolName, encodedTok,
+		assign.HashPath, assign.PeerAddr, protocol.UpgradeProtocolName, encodedTok,
 	)
 	if _, err := io.WriteString(conn, reqStr); err != nil {
 		handshake.Err = fmt.Errorf("write upgrade request: %w", err)

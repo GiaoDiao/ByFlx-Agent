@@ -3,7 +3,7 @@
 Official public release repository for **ByFlx Agent** (`byflx.com`) — lightweight, non-root, offline-Ed25519-verified node agent for the ByFlx global traffic-sharing network.
 
 > **前置要求 / Prerequisite**
-> 本项目使用控制台签发的一次性安装票据（`bt1_...`），不接受长期账号密钥安装。
+> 本项目使用控制台为每个账号固定生成的安装票据（`BF...`），不接受长期账号密钥安装。
 > 部署前请先前往 [https://byflx.com](https://byflx.com) 注册账号，并从控制台复制本次安装命令。
 
 ---
@@ -12,7 +12,7 @@ Official public release repository for **ByFlx Agent** (`byflx.com`) — lightwe
 
 1. 在 [ByFlx 控制台](https://byflx.com/console) 点击「复制安装命令」。
 2. 在目标机器的终端粘贴并执行一次。使用 root 或有 sudo / doas 权限的账号，无需手填版本、服务器、端口或限额。
-3. 在控制台确认节点上线。命令含有 15 分钟有效的一次性票据，请勿公开分享。成功绑定后自动删除票据，重连使用本机节点身份。
+3. 在控制台确认节点上线。票据与账号绑定并长期固定，多个节点可以使用同一账号票据安装；请勿公开分享。
 
 首次绑定时从主站继承「节点配置与套装 → 新节点默认配置」，包括带宽、日/月流量、单包上限、任务间隔和升级推送偏好。可在节点管理中单独修改限额。仅保存默认值不会覆盖已有节点。
 
@@ -22,11 +22,23 @@ Official public release repository for **ByFlx Agent** (`byflx.com`) — lightwe
 | --- | --- | --- |
 | Linux | systemd 或 OpenRC | x86_64、ARM64、ARMv7、x86 32 位、RISC-V 64 位 |
 | macOS | launchd | Intel、Apple Silicon |
-| Docker / NAS | Docker Compose 插件或独立的 docker-compose | Linux amd64、arm64、arm/v7 |
+| Docker / NAS | 直接运行 Docker 容器，或由自动安装脚本使用 Compose | Linux amd64、arm64、arm/v7 |
 
 原生安装使用 GitHub 正式版 `latest`，校验 Ed25519 签名和 SHA-256。终端需要 curl 或 wget 和 Bash（Alpine 可自动补装 Bash）。缺少解包或验签工具时，支持的 Linux 包管理器会安装必要依赖。macOS 在系统 OpenSSL 不支持验签时需要 Python 3。
 
-没有可用系统服务的 Linux 主机，以及识别到 Docker 的群晖、QNAP，优先使用已安装的 Docker Compose。也可在复制命令前勾选「仅用 Docker」。脚本不会安装 Docker 引擎。容器使用 `ghcr.io/giaodiao/byflx-agent:latest`，只建立出站连接，节点身份保存在 Compose 数据卷中。脚本重装时沿用已有部署方式，不自动迁移手动创建的容器或数据卷。
+没有可用系统服务的 Linux 主机，以及识别到 Docker 的群晖、QNAP，自动安装脚本优先使用已安装的 Docker Compose。脚本不会安装 Docker 引擎，也不会迁移手动创建的容器或数据卷。
+
+### 网络与虚拟化
+
+KVM、LXC 按实际系统服务与网络能力接入，不需要为 Agent 配置域名或 Cloudflare。主站负责撮合，任务流量只在两台 Agent 之间直连。双栈节点会向同一主站发起短连接，独立验证另一协议族。只有双方有共同的 IPv4 或 IPv6 路径，且至少一端通过入站探测时才能配对。NAT 节点可主动连接并收发数据；两个仅出站节点不能互连。
+
+Docker 默认仅出站，IPv6 取决于容器网络。受限 LXC 需具备可用的服务管理器或 Docker 环境。纯 IPv6 主机还需能访问 GitHub Releases 或 GHCR；下载源仅提供 IPv4 时需具备 DNS64/NAT64 等下载路径。
+
+### Docker 直接安装
+
+控制台的「Docker 安装」命令直接运行 `ghcr.io/giaodiao/byflx-agent:latest`，不需要 Bash 或 Compose。使用有 Docker 权限的账号执行。容器名为 `byflx-agent`，身份和配额保存在命名卷 `byflx-data`，挂载到 `/data`。使用 `docker logs byflx-agent` 查看状态，使用 `docker restart byflx-agent` 重启。直接安装不会创建 `/opt/byflx/agent`，不要与脚本安装混用。
+
+`BYFLX_TICKET` 仅接受账号固定的 `BF...` 票据，不要使用账号登录密钥。该票据可以为同一账号绑定多个节点；命令历史及 Docker 容器配置可能保留该值，请勿公开分享。重启时已绑定的数据卷优先，不会重复初始化节点身份。
 
 ### 查看状态与管理
 

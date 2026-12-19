@@ -26,7 +26,7 @@ import (
 
 // Injected via -ldflags in .github/workflows/release-agent.yml
 var (
-	Version           = "1.8.6-dev"
+	Version           = "1.8.7-dev"
 	GitCommit         = "local"
 	BuildTime         = ""
 	DefaultGitHubRepo = "GiaoDiao/ByFlx-Agent"
@@ -51,7 +51,7 @@ func main() {
 		tlsKeyFile    = flag.String("tls-key", os.Getenv("TLS_KEY_FILE"), "Optional custom TLS private key PEM file (BYOC mode)")
 		coordProbeIPs = flag.String("coord-probe-ips", os.Getenv("COORD_PROBE_IPS"), "Optional comma-separated Coordinator outbound probe IPs (for CDN/reverse-proxy setups)")
 		dataDir       = flag.String("data-dir", envOr("DATA_DIR", "./data"), "Persistent node identity and quota directory")
-		prepareTicket = flag.Bool("prepare-ticket", false, "Read single-use installation ticket from stdin for a Docker volume")
+		prepareTicket = flag.Bool("prepare-ticket", false, "Read the account BF installation ticket from stdin for a Docker volume")
 		managed       = flag.Bool("managed", false, "Wait for explicit service restart after access rejection")
 		geoHint       = flag.String("geo-hint", os.Getenv("GEO_HINT"), "Optional city geo hint for local dev")
 	)
@@ -113,24 +113,10 @@ func main() {
 		log.Fatalf("control URL security check failed: %v", err)
 	}
 
-	ticketPath := filepath.Join(*dataDir, "install.ticket")
-	raw, err := os.ReadFile(ticketPath)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		log.Fatalf("read install ticket: %v", err)
-	}
-	key := strings.TrimSpace(string(raw))
-	if key != "" && (!strings.HasPrefix(key, "bt1_") || wsclient.ValidateAccessKeyFormat(key) != nil) {
-		log.Fatal("invalid install ticket; copy a new command from the console")
-	}
-	if _, err := os.Stat(filepath.Join(*dataDir, "fluxnet.key")); errors.Is(err, os.ErrNotExist) {
-		if key == "" {
-			log.Fatal("first installation requires a console install ticket")
-		}
-		for _, name := range []string{"quota.json", "pending_receipts.json", "endpoint.key"} {
-			if _, e := os.Stat(filepath.Join(*dataDir, name)); !errors.Is(e, os.ErrNotExist) {
-				log.Fatal("node identity missing in existing data directory; restore it before continuing")
-			}
-		}
+	installMode := wsclient.DetectInstallMode()
+	key, err := loadInstallTicket(*dataDir, installMode == "docker")
+	if err != nil {
+		log.Fatal(err)
 	}
 	id, err := identity.LoadOrCreateWithOptions(*dataDir, *tlsCertFile, *tlsKeyFile)
 	if err != nil {
@@ -143,7 +129,7 @@ func main() {
 	if ip := net.ParseIP(*listenHost); effectiveDev && ip.IsLoopback() {
 		listenAddr = net.JoinHostPort(ip.String(), "49152")
 	}
-	if wsclient.DetectInstallMode() == "docker" {
+	if installMode == "docker" {
 		listenAddr = ""
 	}
 	tr := transport.NewEngine(id, q, listenAddr)
@@ -156,7 +142,6 @@ func main() {
 	defer tr.Close()
 	effAdvPort := actualPort
 	ipStack := wsclient.DetectIPStack()
-	installMode := wsclient.DetectInstallMode()
 	if *managed && installMode == "manual" {
 		installMode = "script"
 	}
@@ -209,13 +194,62 @@ func main() {
 	}
 }
 
+func loadInstallTicket(dir string, docker bool) (string, error) {
+	var supplied string
+	if docker {
+		supplied = strings.TrimSpace(os.Getenv("BYFLX_TICKET"))
+		_ = os.Unsetenv("BYFLX_TICKET")
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "install.ticket"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("read install ticket: %w", err)
+	}
+	pending := strings.TrimSpace(string(raw))
+	_, err = os.Stat(filepath.Join(dir, "fluxnet.key"))
+	if errors.Is(err, os.ErrNotExist) {
+		for _, name := range []string{"quota.json", "pending_receipts.json", "endpoint.key"} {
+			if _, e := os.Stat(filepath.Join(dir, name)); !errors.Is(e, os.ErrNotExist) {
+				return "", errors.New("node identity missing in existing data directory; restore it before continuing")
+			}
+		}
+		if pending == "" && supplied == "" {
+			return "", errors.New("first installation requires a console install ticket")
+		}
+	} else if err != nil {
+		return "", fmt.Errorf("check node identity: %w", err)
+	} else if pending == "" && supplied == "" {
+		// Docker restores the original environment at each restart. A successful
+		// auth removes install.ticket; never re-enroll an existing identity then.
+		return "", nil
+	}
+	if supplied != "" {
+		if !wsclient.IsInstallTicket(supplied) {
+			return "", errors.New("invalid installation ticket")
+		}
+		if pending != "" {
+			if supplied != pending {
+				return "", errors.New("installation ticket does not match the pending account")
+			}
+			return pending, nil
+		}
+		if err := prepareBinding(dir, strings.NewReader(supplied)); err != nil {
+			return "", err
+		}
+		return supplied, nil
+	}
+	if !wsclient.IsInstallTicket(pending) {
+		return "", errors.New("invalid install ticket; copy a new command from the console")
+	}
+	return pending, nil
+}
+
 func prepareBinding(dir string, in io.Reader) error {
 	raw, err := io.ReadAll(io.LimitReader(in, 128))
 	if err != nil {
 		return err
 	}
 	ticket := strings.TrimSpace(string(raw))
-	if !strings.HasPrefix(ticket, "bt1_") || wsclient.ValidateAccessKeyFormat(ticket) != nil {
+	if !wsclient.IsInstallTicket(ticket) {
 		return errors.New("invalid installation ticket")
 	}
 	f, err := os.CreateTemp(dir, ".ticket-*")

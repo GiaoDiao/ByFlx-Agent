@@ -355,15 +355,15 @@ jobs:
           cat > /tmp/release-notes.md <<EOF
           ## ByFlx Agent \`${VERSION}\`
 
-          > **接入前置要求 / Prerequisite**：已禁用长期密钥安装。请先在 [https://byflx.com](https://byflx.com) 注册账号，并从控制台复制本次安装的一次性 \`bt1_...\` 票据命令。
-          > Long-lived key installation is disabled. Register at [https://byflx.com](https://byflx.com) first, then copy a one-time \`bt1_...\` installation ticket command from the console.
+          > **接入前置要求 / Prerequisite**：已禁用长期密钥安装。请先在 [https://byflx.com](https://byflx.com) 注册账号，并从控制台复制该账号固定的 \`BF...\` 安装命令。
+          > Long-lived key installation is disabled. Register at [https://byflx.com](https://byflx.com) first, then copy the fixed per-account \`BF...\` installation command from the console.
 
           - **Integrity / 完整性**: ${SIG_STATUS}
           - **Release Signing PubKey (\`AGENT_RELEASE_PUBKEY_1\`)**: \`${PUB1:-not-configured}\`
 
           ### 一键安装 / Quick Install
           从 [ByFlx 控制台](https://byflx.com/console) 复制安装命令，在 Linux、macOS 或 Docker / NAS 宿主机终端执行一次。带宽、流量和任务间隔在主站配置，安装命令请勿分享。
-          Copy the one-time command from the console and run it on the target host. [Installation and management](https://github.com/${GITHUB_REPO}/blob/${VERSION}/README.md).
+          Copy the account installation command from the console and run it on the target host. [Installation and management](https://github.com/${GITHUB_REPO}/blob/${VERSION}/README.md).
 
           ### 远程自升级 / Remote Self-Upgrade
           本版本附带 \`manifest.json\`、\`manifest.json.sig\` 与 \`SHA256SUMS\`，支持通过 ByFlx 用户控制台、独立管理后台或本地命令 \`byflx-agent -upgrade\` 自动执行离线 Ed25519 验签、SHA-256 校验与原子热切换升级。

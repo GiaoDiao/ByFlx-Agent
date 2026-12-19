@@ -16,7 +16,7 @@ set -euo pipefail
 # ==============================================================================
 # ByFlx Agent installer: systemd, OpenRC, launchd or Docker Compose.
 #
-# Copy a single-use installation command from the user console.
+# Copy the fixed account installation command from the user console.
 TICKET=""
 RELEASE_BASE=""
 DEFAULT_REPO="__BYFLX_GITHUB_REPO__"
@@ -73,14 +73,14 @@ err()  { printf "\033[1;31m[ByFlx ERROR]\033[0m %s\n" "$*" >&2; exit 1; }
 
 usage() {
   cat <<'EOF'
-ByFlx Agent: copy the one-time command from the console.
+ByFlx Agent: copy the fixed account installation command from the console.
 Auto-detects systemd, OpenRC, launchd or Docker Compose.
 Manage bandwidth, quotas and task limits in the console.
 
 Options:
   --server <wss://...>         Coordinator WSS URL (default: wss://edge.byflx.com/ws/agent)
   --dev                       Allow loopback ws:// for local development
-  --ticket <ticket>            Single-use binding ticket from the console
+  --ticket <ticket>            Fixed per-account BF installation ticket
   --release-base <https-url>   Base URL for the selected build
   --tls-cert <path>            Optional custom TLS certificate PEM (BYOC mode)
   --tls-key <path>             Optional custom TLS private key PEM (BYOC mode)
@@ -292,7 +292,7 @@ validate_release_pubkey "$RELEASE_PUBKEY_2_HEX"
 if [ "$DEV_MODE" != true ] || [[ ! "$RELEASE_BASE" =~ ^http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?/ ]]; then
   validate_mirror_url "$RELEASE_BASE"
 fi
-if [ -n "$TICKET" ] && [[ ! "$TICKET" =~ ^bt1_[0-9a-f]{64}$ ]]; then err "Invalid ticket. Copy a new install command from the console."; fi
+if [ -n "$TICKET" ] && [[ ! "$TICKET" =~ ^BF[0-9a-f]{64}$ ]]; then err "Invalid ticket. Copy the installation command from the console."; fi
 validate_optional_file_path "--tls-cert" "$TLS_CERT_FILE"
 validate_optional_file_path "--tls-key" "$TLS_KEY_FILE"
 

@@ -201,14 +201,14 @@ if (-not $Upgrade) {
   }
 }
 if (-not $Upgrade) {
-  if ($Ticket -cnotmatch '^bt1_[a-f0-9]{64}$' -and ($Ticket -or !(Test-Path -LiteralPath (Join-Path $DataDir 'fluxnet.key')))) {
+  if ($Ticket -cnotmatch '^BF[a-f0-9]{64}$' -and ($Ticket -or !(Test-Path -LiteralPath (Join-Path $DataDir 'fluxnet.key')))) {
     throw 'Copy a fresh installation command from the console.'
   }
 }
 
 New-Item -ItemType Directory -Force -Path $InstallDir, $DataDir | Out-Null
 
-# Restrict the data directory before writing the one-time ticket.
+# Restrict the data directory before writing the account installation ticket.
 # Locale-independent well-known SIDs: *S-1-5-19 = LocalService, *S-1-5-32-544 = Administrators, *S-1-5-18 = SYSTEM
 icacls $DataDir /inheritance:r /grant:r "*S-1-5-19:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" /Q | Out-Null
 if ($LASTEXITCODE -ne 0) {

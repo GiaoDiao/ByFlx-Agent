@@ -15,21 +15,27 @@ import (
 const (
 	accessKeyFilename = "access.key"
 	accessKeyLength   = 32
+	installTicketLen  = 66
 )
 
 // ErrAccessKeyRequired is returned when neither an explicit access key nor a
 // persisted local access.key file is available. Keyless auto-registration is
 // disabled; operators must register on the website first.
-var ErrAccessKeyRequired = errors.New("installation ticket required: copy a new installation command from https://byflx.com/console")
+var ErrAccessKeyRequired = errors.New("installation ticket required: copy the account installation command from https://byflx.com/console")
 
-// ValidateAccessKeyFormat performs basic client-side syntax checks (32 ASCII
-// alphanumeric characters) without embedding server-side key signature rules in
-// the distributed Agent binary.
+// IsInstallTicket distinguishes enrollment tickets from login keys that start with BF.
+func IsInstallTicket(raw string) bool {
+	if len(raw) != installTicketLen || !strings.HasPrefix(raw, "BF") {
+		return false
+	}
+	_, err := hex.DecodeString(raw[2:])
+	return err == nil
+}
+
+// ValidateAccessKeyFormat checks both supported credential formats.
 func ValidateAccessKeyFormat(key string) error {
-	if strings.HasPrefix(key, "bt1_") && len(key) == 68 {
-		if _, err := hex.DecodeString(key[4:]); err == nil {
-			return nil
-		}
+	if IsInstallTicket(key) {
+		return nil
 	}
 	if len(key) != accessKeyLength {
 		return protocol.ErrInvalidAccessKey

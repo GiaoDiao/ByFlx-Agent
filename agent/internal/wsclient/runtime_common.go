@@ -133,7 +133,8 @@ func DetectIPStack() string {
 			}
 			if ip.To4() != nil {
 				hasV4 = true
-			} else if ip.To16() != nil && !isPrivateULA(ip) {
+			} else if ip.To16() != nil && ip.IsGlobalUnicast() {
+				// ULA may have NAT66 egress; interface presence is only a hint.
 				hasV6 = true
 			}
 		}
@@ -145,10 +146,6 @@ func DetectIPStack() string {
 		return "v6"
 	}
 	return "v4"
-}
-
-func isPrivateULA(ip net.IP) bool {
-	return len(ip) == net.IPv6len && (ip[0]&0xfe) == 0xfc
 }
 
 // ValidateControlServerURL enforces wss:// in production (!devMode) per §4.7.6.

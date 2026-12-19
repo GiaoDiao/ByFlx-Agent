@@ -519,7 +519,7 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 		Arch:               runtime.GOARCH,
 		InstallMode:        c.cfg.InstallMode,
 		RunAsRoot:          c.cfg.RunAsRoot,
-		Capabilities:       []string{protocol.CapDuplex, protocol.CapHashPathV1, protocol.CapSignedUpgradeV1, protocol.CapConfigAckV1, protocol.CapQuotaSnapshot, protocol.CapTaskReady},
+		Capabilities:       []string{protocol.CapDuplex, protocol.CapHashPathV1, protocol.CapSignedUpgradeV1, protocol.CapConfigAckV1, protocol.CapQuotaSnapshot, protocol.CapTaskReady, protocol.CapFamilyCheck},
 		EndpointSecret:     hex.EncodeToString(secBytes),
 		SecretVersion:      secVer,
 		TLSSPKISHA256:      spkiHex,
@@ -656,7 +656,7 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 	go c.maintenanceLoop(sessCtx, sendCh)
 
 	// Read loop
-	var lastStatusWrite time.Time
+	var lastStatusWrite, lastFamilyCheck time.Time
 	taskCancels := make(map[string]context.CancelFunc)
 	var taskMu sync.Mutex
 	for {
@@ -707,6 +707,13 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 				return false, false, sessCtx.Err()
 			}
 
+		case "family_check":
+			var check protocol.FamilyCheckRequest
+			if authenticated.Load() && c.cfg.IPStack == "dual" && now.Sub(lastFamilyCheck) >= 20*time.Second && json.Unmarshal(env.Payload, &check) == nil {
+				lastFamilyCheck = now
+				go c.checkFamily(sessCtx, check)
+			}
+
 		case "auth_ack":
 			var ack protocol.AuthAckPayload
 			if err := json.Unmarshal(env.Payload, &ack); err == nil {
@@ -716,7 +723,7 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 				}
 				c.transport.SetCoordinatorPubKey(pub)
 				c.bound.Store(true)
-				if strings.HasPrefix(c.cfg.FluxToken, "bt1_") {
+				if IsInstallTicket(c.cfg.FluxToken) {
 					c.cfg.FluxToken = ""
 					if c.cfg.DataDir != "" {
 						_ = os.Remove(filepath.Join(c.cfg.DataDir, "install.ticket"))

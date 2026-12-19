@@ -26,6 +26,7 @@ const (
 	CapConfigAckV1     = "config_ack_v1"
 	CapQuotaSnapshot   = "quota_snapshot_v1"
 	CapTaskReady       = "task_ready_v1"
+	CapFamilyCheck     = "family_check_v1"
 )
 
 // HasCapability reports whether caps contains target.
@@ -48,9 +49,15 @@ type AgentRuntimeSecurity struct {
 	SecretGraceMinutes   int  `json:"secret_grace_minutes"`
 }
 
+type FamilyCheckRequest struct {
+	Family int    `json:"family"`
+	Nonce  string `json:"nonce"`
+}
+
 type AuthPayload struct {
+	FamilyCheck        string   `json:"family_check,omitempty"` // One-time nonce, never an enrollment.
 	KeyChallenge       bool     `json:"key_challenge,omitempty"`
-	FluxToken          string   `json:"flux_token,omitempty"` // one-use ticket on enrollment, omitted on reconnect
+	FluxToken          string   `json:"flux_token,omitempty"` // Account installation ticket, omitted on reconnect.
 	PublicKey          string   `json:"public_key"`           // hex 32B Ed25519 pubkey
 	ListenPort         int      `json:"listen_port"`
 	AdvertisePort      int      `json:"advertise_port,omitempty"` // public port if different from listen_port (Docker/NAT forward)
