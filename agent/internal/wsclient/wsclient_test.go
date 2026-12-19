@@ -111,6 +111,7 @@ func TestAuthChallengePreloadsCoordinatorProbeIPsAndKeepaliveDetectsSilentPeer(t
 		}
 		// Send auth_ack
 		rawAck, _ := protocol.MarshalEnvelope("auth_ack", protocol.AuthAckPayload{
+			ServerTimeMs:   time.Now().UnixMilli(),
 			CoordinatorPub: testTaskSigningPub,
 			NodeID:         id.NodeID,
 			AccountAlias:   "testnode",
@@ -203,6 +204,7 @@ func TestKeepaliveHealthyIdleSurvivesAndReadTimeoutFiresWhenSilent(t *testing.T)
 				return
 			}
 			rawAck, _ := protocol.MarshalEnvelope("auth_ack", protocol.AuthAckPayload{
+				ServerTimeMs:   time.Now().UnixMilli(),
 				CoordinatorPub: testTaskSigningPub,
 				NodeID:         id.NodeID,
 				AccountAlias:   "idle-ok",
@@ -271,6 +273,7 @@ func TestKeepaliveHealthyIdleSurvivesAndReadTimeoutFiresWhenSilent(t *testing.T)
 				return
 			}
 			rawAck, _ := protocol.MarshalEnvelope("auth_ack", protocol.AuthAckPayload{
+				ServerTimeMs:   time.Now().UnixMilli(),
 				CoordinatorPub: testTaskSigningPub,
 				NodeID:         id.NodeID,
 				AccountAlias:   "silent-read-timeout",

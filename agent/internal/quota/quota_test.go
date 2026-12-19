@@ -15,6 +15,40 @@ import (
 	"fluxnet/pkg/protocol"
 )
 
+func TestCoordinatorBillingTimeAcrossRestartAndRollover(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2020, 1, 30, 23, 59, 59, 0, time.UTC)
+	limits := protocol.LocalLimits{QuotaTimezone: "UTC"}
+	start := func() *Guard {
+		g := NewGuardWithOptions(dir, limits, Options{OverheadFactor: 1})
+		g.SetClock(func() time.Time { return now })
+		if err := g.ApplyRemote(limits); err != nil {
+			t.Fatal(err)
+		}
+		return g
+	}
+	g := start()
+	check := func(day, month uint64) {
+		t.Helper()
+		d, m, _, _, _ := g.Snapshot()
+		if d != day || m != month {
+			t.Fatalf("at %v got %d/%d, want %d/%d", now, d, m, day, month)
+		}
+	}
+	g.RecordBytes(100)
+	g = start()
+	check(100, 100)
+	now = now.Add(time.Second)
+	check(0, 100)
+	now = now.Add(24 * time.Hour)
+	check(0, 0)
+	g.RecordBytes(30)
+	now = now.Add(-time.Second)
+	check(30, 30)
+	now = now.Add(time.Second)
+	check(30, 30)
+}
+
 func TestQuotaReservationBootIDRecoveryAndCorruptFailSafe(t *testing.T) {
 	dir := t.TempDir()
 	g := NewGuardWithOptions(dir, protocol.LocalLimits{

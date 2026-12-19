@@ -249,13 +249,28 @@ func TestInvalidTokenAndWrongClientSPKIRejected(t *testing.T) {
 
 // §13.1 #6 & #8: Full end-to-end hash-path transfer succeeds with dual Ed25519 receipts, and replay returns 404.
 func TestEndToEndHashPathTransferAndReplayRejection(t *testing.T) {
+	for _, offset := range []time.Duration{0, 206 * time.Second, -206 * time.Second} {
+		t.Run(offset.String(), func(t *testing.T) { testTransferWithClockOffset(t, offset) })
+	}
+}
+
+func testTransferWithClockOffset(t *testing.T, offset time.Duration) {
 	_, coordPriv, idA, idB, engA, engB, portB := newTestEnginePair(t)
 	addrB := fmt.Sprintf("127.0.0.1:%d", portB)
 	spkiA := idA.ClientTLSSPKIHex()
 	spkiB, _, _, _ := idB.TLSMeta()
 	secretB, _ := idB.CurrentEndpointSecret()
 
-	tok := makeSignedTaskToken(t, coordPriv, idA, idB, 256*1024, time.Now().Add(2*time.Minute))
+	local := time.Now()
+	server := local.Add(offset)
+	engA.Clock.Start(server.UnixMilli(), local)
+	engB.Clock.Start(server.UnixMilli(), local)
+	tok := makeSignedTaskToken(t, coordPriv, idA, idB, 256*1024, server.Add(time.Minute))
+	tok.IssuedAt = server.Add(-2 * time.Second).UnixMilli()
+	tok.Sign(coordPriv)
+	if offset != 0 && tok.Verify(coordPriv.Public().(ed25519.PublicKey), local) == nil {
+		t.Fatal("uncorrected host clock should reject this token")
+	}
 	hashPath := protocol.ComputeDataPath(secretB, tok.TaskID, tok.SenderNodeID, tok.ReceiverNodeID, tok.ExpiresUnix)
 
 	assignA := protocol.TaskAssignPayload{
@@ -344,7 +359,7 @@ func TestSecretRotationGraceWindowAndCustomCertReload(t *testing.T) {
 	}
 
 	// Rotate secret with 5m grace window
-	newSecret, v2, err := idB.RotateEndpointSecret(5 * time.Minute)
+	newSecret, v2, err := idB.RotateEndpointSecret(5*time.Minute, engB.Clock.Now())
 	if err != nil || v2 != 2 || string(newSecret) == string(oldSecret) {
 		t.Fatalf("secret rotation failed: v=%d err=%v", v2, err)
 	}

@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"fluxnet/agent/internal/coordclock"
 	"fluxnet/agent/internal/identity"
 	"fluxnet/agent/internal/quota"
 	"fluxnet/agent/internal/transport"
@@ -277,11 +278,11 @@ func (c *Client) retryPendingReceipts(ctx context.Context, sendCh chan<- []byte)
 	}
 }
 
-func (c *Client) queueHeartbeat(sendCh chan<- []byte) {
+func (c *Client) queueHeartbeat(sendCh chan<- []byte, nonce string) {
 	c.heartbeatMu.Lock()
 	defer c.heartbeatMu.Unlock()
 	select {
-	case sendCh <- c.heartbeatMessage():
+	case sendCh <- c.heartbeatMessage(nonce):
 	default:
 	}
 }
@@ -459,6 +460,7 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 		return false, false, err
 	}
 	defer conn.CloseNow()
+	defer c.transport.Clock.EndProbe()
 	conn.SetReadLimit(1 << 20)
 	sessCtx, sessCancel := context.WithCancel(ctx)
 	defer sessCancel()
@@ -488,11 +490,13 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 		lastPeerSeen  atomic.Int64
 		keepaliveErr  atomic.Pointer[error]
 	)
-	lastPeerSeen.Store(time.Now().UnixNano())
+	sessionStart := time.Now()
+	elapsed := func() int64 { return time.Since(sessionStart).Nanoseconds() }
+	lastPeerSeen.Store(elapsed())
 
 	isStable := func() bool {
 		ts := authedAtNano.Load()
-		return ts > 0 && time.Since(time.Unix(0, ts)) >= stableSessionResetWindow
+		return ts > 0 && time.Duration(elapsed()-ts) >= stableSessionResetWindow
 	}
 
 	// Gather §5.1 security & endpoint config for first-connect reporting
@@ -579,7 +583,7 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 					return
 				}
 			case <-readTicker.C:
-				if time.Since(time.Unix(0, lastPeerSeen.Load())) > readTimeout {
+				if time.Duration(elapsed()-lastPeerSeen.Load()) > readTimeout {
 					e := fmt.Errorf("ws peer read timeout (%s)", readTimeout)
 					keepaliveErr.Store(&e)
 					sessCancel()
@@ -600,7 +604,7 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 					_ = conn.CloseNow()
 					return
 				}
-				lastPeerSeen.Store(time.Now().UnixNano())
+				lastPeerSeen.Store(elapsed())
 				if authenticated.Load() {
 					c.writeStatus(true)
 				}
@@ -608,22 +612,28 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 		}
 	}()
 
-	// Heartbeat goroutine (every 15s) — intentionally does NOT refresh status.json so zombie half-open
-	// connections can never masquerade as healthy online nodes (HD-P0-17).
-	go func() {
-		ticker := time.NewTicker(15 * time.Second)
+	var syncState sessionSync
+	// Heartbeats never refresh status.json; only a live coordinator can do so.
+	heartbeats := func() {
+		ticker := time.NewTicker(heartbeatInterval)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-sessCtx.Done():
 				return
-			case <-ticker.C:
-				if authenticated.Load() {
-					c.queueHeartbeat(sendCh)
+			case tick := <-ticker.C:
+				nonce, stale := syncState.probe(tick)
+				if stale {
+					e := errors.New("coordinator time sync expired")
+					keepaliveErr.Store(&e)
+					sessCancel()
+					_ = conn.CloseNow()
+					return
 				}
+				c.queueHeartbeat(sendCh, nonce)
 			}
 		}
-	}()
+	}
 
 	var sentBytes, receivedBytes atomic.Uint64
 	go func() {
@@ -652,9 +662,6 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 		}
 	}()
 
-	// Background endpoint_secret rotation + TLS cert rotation/BYOC reload (§4.2, §4.7.4, §4.7.5)
-	go c.maintenanceLoop(sessCtx, sendCh)
-
 	// Read loop
 	var lastStatusWrite, lastFamilyCheck time.Time
 	taskCancels := make(map[string]context.CancelFunc)
@@ -671,7 +678,7 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 			return false, isStable(), err
 		}
 		now := time.Now()
-		lastPeerSeen.Store(now.UnixNano())
+		lastPeerSeen.Store(elapsed())
 		if authenticated.Load() && now.Sub(lastStatusWrite) >= 15*time.Second {
 			lastStatusWrite = now
 			c.writeStatus(true)
@@ -680,6 +687,7 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 			Type                string          `json:"type"`
 			Payload             json.RawMessage `json:"payload"`
 			CoordinatorProbeIPs []string        `json:"coordinator_probe_ips,omitempty"`
+			ServerTimeMs        int64           `json:"server_time_ms,omitempty"`
 		}
 		if err := json.Unmarshal(data, &env); err != nil {
 			continue
@@ -687,6 +695,9 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 
 		switch env.Type {
 		case "auth_challenge":
+			if authenticated.Load() {
+				continue
+			}
 			var challenge string
 			if err := json.Unmarshal(env.Payload, &challenge); err != nil {
 				return false, false, errors.New("invalid node authentication challenge")
@@ -695,6 +706,9 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 				len(challenge) != len("FLUXNET_AGENT_AUTH_V1:")+64 {
 				return false, false, errors.New("invalid node authentication challenge")
 			}
+			// The coordinator probes our listener before auth_ack. No tasks or quota
+			// updates are accepted until the definitive timestamp in auth_ack.
+			c.transport.Clock.BeginProbe(env.ServerTimeMs, now)
 			// HD-P0-14: apply CoordinatorProbeIPs immediately BEFORE inbound probe runs.
 			if len(env.CoordinatorProbeIPs) > 0 {
 				c.transport.SetCoordinatorIPs(env.CoordinatorProbeIPs...)
@@ -714,12 +728,30 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 				go c.checkFamily(sessCtx, check)
 			}
 
+		case "time_sync":
+			var reply protocol.TimeSyncReply
+			if !authenticated.Load() || json.Unmarshal(env.Payload, &reply) != nil {
+				continue
+			}
+			if syncState.needsReconnect(&c.transport.Clock, reply, now) {
+				return false, isStable(), errors.New("coordinator clock changed; resynchronizing")
+			}
+
 		case "auth_ack":
+			if authenticated.Load() {
+				continue
+			}
 			var ack protocol.AuthAckPayload
 			if err := json.Unmarshal(env.Payload, &ack); err == nil {
 				pub, err := hex.DecodeString(ack.CoordinatorPub)
 				if err != nil || len(pub) != ed25519.PublicKeySize {
 					return false, false, errors.New("invalid Coordinator task signing public key")
+				}
+				if !c.transport.Clock.Start(ack.ServerTimeMs, now) {
+					if coordclock.ValidTime(ack.ServerTimeMs) {
+						return false, false, errors.New("coordinator time jump requires confirmation")
+					}
+					return false, false, errors.New("missing or invalid coordinator time")
 				}
 				c.transport.SetCoordinatorPubKey(pub)
 				c.bound.Store(true)
@@ -728,6 +760,18 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 					if c.cfg.DataDir != "" {
 						_ = os.Remove(filepath.Join(c.cfg.DataDir, "install.ticket"))
 					}
+				}
+				// A fast host may have generated a not-yet-valid self-signed cert.
+				// Reconnect to advertise the new pin before accepting assignments.
+				serverNow := c.transport.Clock.Now()
+				if tlsMode == "self_signed" && (time.Unix(tlsNotAfter, 0).Sub(serverNow) < 7*24*time.Hour || protocol.VerifyCertValidity(c.id.ClientTLSCert().Leaf, serverNow) != nil) {
+					if _, err := c.id.RotateTransportCertAt(serverNow); err != nil {
+						return false, false, err
+					}
+					return false, false, errors.New("transport certificate renewed with coordinator time")
+				}
+				if err := c.id.InitSecretClock(serverNow); err != nil {
+					return false, false, err
 				}
 				if err := c.quota.ApplyRemote(ack.EffectiveLimits); err != nil {
 					return false, false, err
@@ -742,13 +786,9 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 					c.secPolicy = *ack.SecurityPolicy
 					c.stateMu.Unlock()
 				}
-				// §11 Clock skew check (>30s warning)
-				var skewSec int64
-				if ack.ServerTimeMs > 0 {
-					skewSec = (time.Now().UnixMilli() - ack.ServerTimeMs) / 1000
-					if skewSec > 30 || skewSec < -30 {
-						log.Printf("[agent %s] WARNING: system clock skew is %ds vs Coordinator (>30s); enable NTP/chrony!", c.id.NodeID[:8], skewSec)
-					}
+				skewSec := (now.UnixMilli() - ack.ServerTimeMs) / 1000
+				if skewSec > 30 || skewSec < -30 {
+					log.Printf("[agent %s] coordinator time synchronized (host offset=%ds)", shortID(c.id.NodeID), skewSec)
 				}
 				c.stateMu.Lock()
 				c.reachability = ack.Reachability
@@ -757,8 +797,8 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 				c.portError = ack.PortError
 				c.clockSkewSec = skewSec
 				c.stateMu.Unlock()
-				firstAuth := !authenticated.Swap(true)
-				authedAtNano.Store(time.Now().UnixNano())
+				authenticated.Store(true)
+				authedAtNano.Store(elapsed())
 				lastStatusWrite = time.Now()
 				c.writeStatus(true)
 
@@ -780,13 +820,18 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 				}
 				log.Printf("[agent %s] online (reach=%s, stack=%s, mode=%s)",
 					shortID(c.id.NodeID), reachabilityLabel(ack.Reachability), c.cfg.IPStack, c.cfg.InstallMode)
-				if firstAuth {
-					c.queueHeartbeat(sendCh)
-					go c.retryPendingReceipts(sessCtx, sendCh)
-				}
+				syncState.lastGood = now
+				nonce, _ := syncState.probe(time.Now())
+				c.queueHeartbeat(sendCh, nonce)
+				go heartbeats()
+				go c.maintenanceLoop(sessCtx, sendCh)
+				go c.retryPendingReceipts(sessCtx, sendCh)
 			}
 
 		case "config_push":
+			if !authenticated.Load() {
+				continue
+			}
 			var cfgPush protocol.ConfigPushPayload
 			if err := json.Unmarshal(env.Payload, &cfgPush); err == nil {
 				if cfgPush.ConfigVersion < appliedVersion && cfgPush.ConfigID != 0 {
@@ -816,7 +861,7 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 				}
 				if cfgPush.ConfigID != 0 {
 					select {
-					case sendCh <- c.heartbeatMessage():
+					case sendCh <- c.heartbeatMessage(""):
 					case <-sessCtx.Done():
 					}
 
@@ -923,7 +968,7 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 				}
 				continue
 			}
-			taskCtx, cancel := context.WithDeadline(sessCtx, time.Unix(assign.Token.ExpiresUnix, 0))
+			taskCtx, cancel := context.WithDeadline(sessCtx, c.transport.Clock.Deadline(assign.Token.ExpiresUnix))
 			taskCancels[id] = cancel
 			taskMu.Unlock()
 			bytes := &receivedBytes
@@ -965,7 +1010,7 @@ func (c *Client) maintenanceLoop(ctx context.Context, sendCh chan<- []byte) {
 				rotHours = 24
 			}
 			// §4.2 Auto-rotate endpoint_secret based on persisted rotated_at (survives WS reconnects)
-			if time.Since(c.id.SecretRotatedAt()) >= time.Duration(rotHours)*time.Hour {
+			if c.transport.Clock.Now().Sub(c.id.SecretRotatedAt()) >= time.Duration(rotHours)*time.Hour {
 				c.performSecretRotation(ctx, sendCh)
 			}
 			// §4.7.5 Check custom cert reload every hour; §4.7.4 rotate 90d self-signed cert every 30 days (<=60d left)
@@ -974,8 +1019,8 @@ func (c *Client) maintenanceLoop(ctx context.Context, sendCh chan<- []byte) {
 			var err error
 			if mode == "custom" {
 				changed, err = c.id.ReloadCustomCertIfChanged()
-			} else if time.Until(time.Unix(notAfterUnix, 0)) <= 60*24*time.Hour {
-				changed, err = c.id.RotateTransportCert()
+			} else if time.Unix(notAfterUnix, 0).Sub(c.transport.Clock.Now()) <= 60*24*time.Hour {
+				changed, err = c.id.RotateTransportCertAt(c.transport.Clock.Now())
 			}
 			if err != nil {
 				log.Printf("[agent %s] TLS cert check/rotate warning: %v", c.id.NodeID[:8], err)
@@ -1005,7 +1050,7 @@ func (c *Client) performSecretRotation(ctx context.Context, sendCh chan<- []byte
 	if graceMin <= 0 {
 		graceMin = 10
 	}
-	nextSec, nextVer, err := c.id.RotateEndpointSecret(time.Duration(graceMin) * time.Minute)
+	nextSec, nextVer, err := c.id.RotateEndpointSecret(time.Duration(graceMin)*time.Minute, c.transport.Clock.Now())
 	if err != nil {
 		log.Printf("[agent %s] endpoint secret rotation failed: %v", c.id.NodeID[:8], err)
 		return
@@ -1021,7 +1066,7 @@ func (c *Client) performSecretRotation(ctx context.Context, sendCh chan<- []byte
 	}
 }
 
-func (c *Client) heartbeatMessage() []byte {
+func (c *Client) heartbeatMessage(nonce string) []byte {
 	usedD, usedM, remD, remM, exhausted, quota := c.quota.HeartbeatQuota()
 	st := "idle"
 	if exhausted {
@@ -1030,6 +1075,8 @@ func (c *Client) heartbeatMessage() []byte {
 		st = "busy"
 	}
 	hb, _ := protocol.MarshalEnvelope("heartbeat", protocol.HeartbeatPayload{
+		SyncedTimeMs:     c.transport.Clock.Now().UnixMilli(),
+		TimeNonce:        nonce,
 		Status:           st,
 		RemDailyBytes:    remD,
 		RemMonthlyBytes:  remM,
@@ -1100,7 +1147,7 @@ func (c *Client) handleTask(ctx, taskCtx context.Context, assign protocol.TaskAs
 	res := c.transport.ExecuteTaskWithProgress(taskCtx, assign, ready, progress)
 	// A terminal report can immediately cause the Coordinator to assign the next task.
 	release()
-	c.queueHeartbeat(sendCh)
+	c.queueHeartbeat(sendCh, "")
 	if res.Err != nil {
 		if errors.Is(taskCtx.Err(), context.Canceled) {
 			return

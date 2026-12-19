@@ -51,6 +51,7 @@ type persistedQuota struct {
 // Guard enforces local hard protection limits (daily/monthly byte caps + durable reservations + token-bucket bandwidth throttling).
 type Guard struct {
 	mu             sync.Mutex
+	now            func() time.Time
 	filePath       string
 	bootID         string
 	overheadFactor float64
@@ -97,6 +98,7 @@ func NewGuard(dataDir string, local protocol.LocalLimits) *Guard {
 
 func NewGuardWithOptions(dataDir string, local protocol.LocalLimits, opts Options) *Guard {
 	g := &Guard{
+		now:            time.Now,
 		filePath:       filepath.Join(dataDir, "quota.json"),
 		bootID:         protocol.RandomHex(16),
 		overheadFactor: clampOverheadFactor(opts.OverheadFactor),
@@ -148,8 +150,8 @@ func NewGuardWithOptions(dataDir string, local protocol.LocalLimits, opts Option
 				recovered = true
 			}
 		}
-		rotated := g.refreshBucketsLocked(time.Now().UTC())
-		if recovered && !rotated {
+		// Do not rotate at boot: the host may already be in tomorrow's billing period.
+		if recovered {
 			if err := g.saveLocked(); err != nil {
 				log.Printf("[quota] failed to persist boot_id recovery state: %v", err)
 			}
@@ -157,6 +159,13 @@ func NewGuardWithOptions(dataDir string, local protocol.LocalLimits, opts Option
 	}
 	g.rebuildLimiterLocked()
 	return g
+}
+
+// SetClock selects the billing clock before applying the first remote limits.
+func (g *Guard) SetClock(now func() time.Time) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.now = now
 }
 
 // SetOverheadFactor configures the L2-L4/TLS wire overhead multiplier (clamped to [1.00, 1.50]).
@@ -334,7 +343,7 @@ func (g *Guard) ApplyRemote(remote protocol.LocalLimits) error {
 	g.state.Limits = remote
 	g.state.QuotaTimezone = g.location.String()
 	g.state.ResetDay = remote.MonthlyResetDay
-	g.refreshBucketsLocked(time.Now().UTC())
+	g.refreshBucketsLocked(g.now())
 	if old.BandwidthThresholdMbps != remote.BandwidthThresholdMbps {
 		g.rebuildLimiterLocked()
 	}
@@ -366,7 +375,7 @@ func (g *Guard) canFitLocked(totalBytes uint64) bool {
 	if g.corrupt || g.dirty {
 		return false
 	}
-	g.refreshBucketsLocked(time.Now().UTC())
+	g.refreshBucketsLocked(g.now())
 	if g.dirty {
 		return false
 	}
@@ -416,7 +425,7 @@ func (g *Guard) SettleTask(taskID string, actualBytes uint64) error {
 	if g.corrupt {
 		return ErrQuotaCorrupt
 	}
-	g.refreshBucketsLocked(time.Now().UTC())
+	g.refreshBucketsLocked(g.now())
 	if _, reserved := g.state.Reserved[taskID]; !reserved {
 		return nil
 	}
@@ -455,7 +464,7 @@ func (g *Guard) RecordBytes(n uint64) {
 	if g.corrupt {
 		return
 	}
-	g.refreshBucketsLocked(time.Now().UTC())
+	g.refreshBucketsLocked(g.now())
 	billable := applyOverhead(n, g.overheadFactor)
 	g.state.UsedDaily = satAddU64(g.state.UsedDaily, billable)
 	g.state.UsedMonthly = satAddU64(g.state.UsedMonthly, billable)
@@ -509,7 +518,7 @@ func (g *Guard) snapshot(heartbeat bool) (usedDaily, usedMonthly, remDaily, remM
 	if g.corrupt || (g.dirty && g.saveLocked() != nil) {
 		return g.state.UsedDaily, g.state.UsedMonthly, 0, 0, true, details
 	}
-	g.refreshBucketsLocked(time.Now().UTC())
+	g.refreshBucketsLocked(g.now())
 	if g.dirty {
 		return g.state.UsedDaily, g.state.UsedMonthly, 0, 0, true, details
 	}

@@ -80,8 +80,9 @@ func tightenFileMode0600(path string) {
 }
 
 type endpointSecretMeta struct {
-	Version   int       `json:"version"`
-	RotatedAt time.Time `json:"rotated_at"`
+	Version         int       `json:"version"`
+	RotatedAt       time.Time `json:"rotated_at"`
+	CoordinatorTime bool      `json:"coordinator_time,omitempty"`
 }
 
 // Identity manages the node's long-lived Ed25519 identity key, separate ECDSA P-256 (or custom)
@@ -212,7 +213,8 @@ func (id *Identity) initEndpointSecret() error {
 		if meta.Version < 1 {
 			meta.Version = 1
 		}
-		meta.RotatedAt = time.Now().UTC()
+		meta.RotatedAt = time.Time{}
+		meta.CoordinatorTime = false
 		if raw, err := json.Marshal(meta); err == nil {
 			_ = atomicWriteFile0600(metaPath, raw)
 		}
@@ -220,8 +222,9 @@ func (id *Identity) initEndpointSecret() error {
 	if meta.Version < 1 {
 		meta.Version = 1
 	}
-	if meta.RotatedAt.IsZero() {
-		meta.RotatedAt = time.Now().UTC()
+	if !meta.CoordinatorTime {
+		// Legacy metadata used the host date and may be far in the future.
+		meta.RotatedAt = time.Time{}
 	}
 
 	id.mu.Lock()
@@ -254,9 +257,9 @@ func (id *Identity) initTransportCerts() error {
 		return nil
 	}
 
-	// Self-signed de-fingerprinted ECDSA P-256 cert (rotate if missing or < 7 days left)
+	// Defer age-based rotation until the coordinator supplies the current time.
 	cert, spki, notAfter, err := protocol.LoadCustomTLSCert(id.tlsCertPath, id.tlsKeyPath)
-	if err != nil || time.Until(notAfter) < 7*24*time.Hour {
+	if err != nil {
 		cert, spki, notAfter, err = protocol.GenerateTransportTLSCert(id.tlsCertPath, id.tlsKeyPath)
 		if err != nil {
 			return fmt.Errorf("generate transport TLS cert: %w", err)
@@ -282,6 +285,28 @@ func (id *Identity) CurrentEndpointSecret() ([]byte, int) {
 	return cp, id.secretVersion
 }
 
+// InitSecretClock establishes a persistent baseline only after authenticated sync.
+func (id *Identity) InitSecretClock(now time.Time) error {
+	id.mu.Lock()
+	defer id.mu.Unlock()
+	if !id.secretRotated.IsZero() && !id.secretRotated.After(now) {
+		return nil
+	}
+	if err := id.saveSecretTime(id.secretVersion, now); err != nil {
+		return err
+	}
+	id.secretRotated = now.UTC()
+	return nil
+}
+
+func (id *Identity) saveSecretTime(version int, now time.Time) error {
+	raw, err := json.Marshal(endpointSecretMeta{Version: version, RotatedAt: now.UTC(), CoordinatorTime: true})
+	if err != nil {
+		return err
+	}
+	return atomicWriteFile0600(filepath.Join(id.DataDir, "endpoint.meta.json"), raw)
+}
+
 // SecretRotatedAt returns the persisted timestamp of the last endpoint secret rotation.
 func (id *Identity) SecretRotatedAt() time.Time {
 	id.mu.RLock()
@@ -290,7 +315,7 @@ func (id *Identity) SecretRotatedAt() time.Time {
 }
 
 // ActiveEndpointSecrets returns all currently valid secrets (current + grace-period previous if unexpired).
-func (id *Identity) ActiveEndpointSecrets(now time.Time) [][]byte {
+func (id *Identity) ActiveEndpointSecrets() [][]byte {
 	id.mu.RLock()
 	defer id.mu.RUnlock()
 	out := make([][]byte, 0, 2)
@@ -299,7 +324,7 @@ func (id *Identity) ActiveEndpointSecrets(now time.Time) [][]byte {
 		copy(cp, id.endpointSecret)
 		out = append(out, cp)
 	}
-	if len(id.prevSecret) == 32 && now.Before(id.prevSecretExp) {
+	if len(id.prevSecret) == 32 && time.Until(id.prevSecretExp) > 0 {
 		cp := make([]byte, 32)
 		copy(cp, id.prevSecret)
 		out = append(out, cp)
@@ -309,7 +334,7 @@ func (id *Identity) ActiveEndpointSecrets(now time.Time) [][]byte {
 
 // RotateEndpointSecret generates a fresh 32-byte endpoint secret, increments version, persists it (0600),
 // and retains the previous secret for the configured grace window (§4.2).
-func (id *Identity) RotateEndpointSecret(grace time.Duration) ([]byte, int, error) {
+func (id *Identity) RotateEndpointSecret(grace time.Duration, now time.Time) ([]byte, int, error) {
 	if grace <= 0 {
 		grace = 10 * time.Minute
 	}
@@ -319,22 +344,19 @@ func (id *Identity) RotateEndpointSecret(grace time.Duration) ([]byte, int, erro
 	}
 
 	id.mu.Lock()
+	defer id.mu.Unlock()
 	nextVer := id.secretVersion + 1
-	old := id.endpointSecret
-	id.prevSecret = old
-	id.prevSecretExp = time.Now().UTC().Add(grace)
-	id.endpointSecret = next
-	id.secretVersion = nextVer
-	id.secretRotated = time.Now().UTC()
-	meta := endpointSecretMeta{Version: nextVer, RotatedAt: id.secretRotated}
-	id.mu.Unlock()
-
 	if err := atomicWriteFile0600(filepath.Join(id.DataDir, "endpoint.key"), []byte(hex.EncodeToString(next)+"\n")); err != nil {
 		return nil, 0, err
 	}
-	if raw, err := json.Marshal(meta); err == nil {
-		_ = atomicWriteFile0600(filepath.Join(id.DataDir, "endpoint.meta.json"), raw)
-	}
+	id.prevSecret = id.endpointSecret
+	// Keep the monotonic reading: UTC conversion would discard it. Previous
+	// secrets live only in memory and must expire after exactly one grace period.
+	id.prevSecretExp = time.Now().Add(grace)
+	id.endpointSecret = next
+	id.secretVersion = nextVer
+	id.secretRotated = now.UTC()
+	_ = id.saveSecretTime(nextVer, now)
 	cp := make([]byte, 32)
 	copy(cp, next)
 	return cp, nextVer, nil
@@ -381,6 +403,10 @@ func (id *Identity) ClientTLSSPKIHex() string {
 
 // RotateTransportCert regenerates the self-signed ECDSA P-256 certificate and re-signs its Ed25519 binding (§4.7.4 #5).
 func (id *Identity) RotateTransportCert() (bool, error) {
+	return id.RotateTransportCertAt(time.Now().UTC())
+}
+
+func (id *Identity) RotateTransportCertAt(now time.Time) (bool, error) {
 	id.mu.RLock()
 	mode := id.tlsCertMode
 	certPath := id.tlsCertPath
@@ -389,7 +415,7 @@ func (id *Identity) RotateTransportCert() (bool, error) {
 	if mode == "custom" {
 		return id.ReloadCustomCertIfChanged()
 	}
-	cert, spki, notAfter, err := protocol.GenerateTransportTLSCert(certPath, keyPath)
+	cert, spki, notAfter, err := protocol.GenerateTransportTLSCertAt(certPath, keyPath, now)
 	if err != nil {
 		return false, err
 	}

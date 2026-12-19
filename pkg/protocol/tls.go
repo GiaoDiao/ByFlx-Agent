@@ -34,6 +34,10 @@ const (
 // The certificate uses a random innocuous hostname CN/SAN (zero product names or NodeIDs) and 90-day validity.
 // If certPath and keyPath are non-empty, it persists PEM files with 0600 permissions.
 func GenerateTransportTLSCert(certPath, keyPath string) (tls.Certificate, [32]byte, time.Time, error) {
+	return GenerateTransportTLSCertAt(certPath, keyPath, time.Now().UTC())
+}
+
+func GenerateTransportTLSCertAt(certPath, keyPath string, now time.Time) (tls.Certificate, [32]byte, time.Time, error) {
 	var zero [32]byte
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -49,7 +53,6 @@ func GenerateTransportTLSCert(certPath, keyPath string) (tls.Certificate, [32]by
 	}
 	hostName := "srv-" + hex.EncodeToString(hostRnd[:]) + ".local"
 
-	now := time.Now().UTC()
 	notAfter := now.Add(90 * 24 * time.Hour)
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
@@ -185,6 +188,10 @@ func VerifyTLSBinding(idPub ed25519.PublicKey, spkiSHA256 [32]byte, notAfterUnix
 // VerifyPeerCertSPKI verifies that rawCerts[0] is within its X.509 validity window
 // and that its SPKI SHA-256 matches one of the expected hex fingerprints.
 func VerifyPeerCertSPKI(rawCerts [][]byte, expectedHexes ...string) error {
+	return verifyPeerCertSPKIAt(rawCerts, time.Now(), expectedHexes...)
+}
+
+func verifyPeerCertSPKIAt(rawCerts [][]byte, now time.Time, expectedHexes ...string) error {
 	if len(rawCerts) == 0 {
 		return errors.New("peer presented no certificate")
 	}
@@ -192,7 +199,7 @@ func VerifyPeerCertSPKI(rawCerts [][]byte, expectedHexes ...string) error {
 	if err != nil {
 		return fmt.Errorf("parse peer cert: %w", err)
 	}
-	if err := VerifyCertValidity(cert, time.Now().UTC()); err != nil {
+	if err := VerifyCertValidity(cert, now); err != nil {
 		return err
 	}
 	spki, err := ComputeCertSPKISHA256(cert)
@@ -224,7 +231,12 @@ func NewHardenedServerTLSConfig(getCert func(*tls.ClientHelloInfo) (*tls.Certifi
 
 // NewPinnedClientTLSConfig returns a TLS 1.3 client config pinned strictly to expectedSPKIHexes with http/1.1 ALPN (§4.7.4 #4).
 func NewPinnedClientTLSConfig(getCert func() tls.Certificate, expectedSPKIHexes ...string) *tls.Config {
+	return NewPinnedClientTLSConfigWithClock(getCert, time.Now, expectedSPKIHexes...)
+}
+
+func NewPinnedClientTLSConfigWithClock(getCert func() tls.Certificate, now func() time.Time, expectedSPKIHexes ...string) *tls.Config {
 	return &tls.Config{
+		Time:       now,
 		MinVersion: tls.VersionTLS13,
 		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
 			c := getCert()
@@ -233,7 +245,7 @@ func NewPinnedClientTLSConfig(getCert func() tls.Certificate, expectedSPKIHexes 
 		InsecureSkipVerify: true, // Strict SPKI SHA-256 pinning performed below in VerifyPeerCertificate
 		NextProtos:         []string{ALPNHTTP11},
 		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
-			return VerifyPeerCertSPKI(rawCerts, expectedSPKIHexes...)
+			return verifyPeerCertSPKIAt(rawCerts, now(), expectedSPKIHexes...)
 		},
 	}
 }
@@ -283,6 +295,10 @@ func GenerateNodeTLSCert(priv ed25519.PrivateKey) (tls.Certificate, error) {
 // VerifyPeerCertNodeID verifies that a peer's presented TLS certificate is within its validity window
 // and contains an Ed25519 public key whose derived NodeID equals expectedNodeID.
 func VerifyPeerCertNodeID(rawCerts [][]byte, expectedNodeID string) error {
+	return verifyPeerCertNodeIDAt(rawCerts, expectedNodeID, time.Now())
+}
+
+func verifyPeerCertNodeIDAt(rawCerts [][]byte, expectedNodeID string, now time.Time) error {
 	if len(rawCerts) == 0 {
 		return errors.New("peer presented no certificate")
 	}
@@ -290,7 +306,7 @@ func VerifyPeerCertNodeID(rawCerts [][]byte, expectedNodeID string) error {
 	if err != nil {
 		return fmt.Errorf("parse peer cert: %w", err)
 	}
-	if err := VerifyCertValidity(cert, time.Now().UTC()); err != nil {
+	if err := VerifyCertValidity(cert, now); err != nil {
 		return err
 	}
 	pub, ok := cert.PublicKey.(ed25519.PublicKey)
@@ -328,13 +344,18 @@ func NewNodeServerTLSConfig(cert tls.Certificate) *tls.Config {
 
 // NewNodeClientTLSConfig returns a legacy TLS 1.3 client config pinned to expectedPeerNodeID.
 func NewNodeClientTLSConfig(cert tls.Certificate, expectedPeerNodeID, alpn string) *tls.Config {
+	return NewNodeClientTLSConfigWithClock(cert, expectedPeerNodeID, alpn, time.Now)
+}
+
+func NewNodeClientTLSConfigWithClock(cert tls.Certificate, expectedPeerNodeID, alpn string, now func() time.Time) *tls.Config {
 	return &tls.Config{
+		Time:               now,
 		MinVersion:         tls.VersionTLS13,
 		Certificates:       []tls.Certificate{cert},
 		InsecureSkipVerify: true,
 		NextProtos:         []string{alpn},
 		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
-			return VerifyPeerCertNodeID(rawCerts, expectedPeerNodeID)
+			return verifyPeerCertNodeIDAt(rawCerts, expectedPeerNodeID, now())
 		},
 	}
 }

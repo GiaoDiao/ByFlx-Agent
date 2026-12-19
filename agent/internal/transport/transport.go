@@ -22,6 +22,7 @@ import (
 	"syscall"
 	"time"
 
+	"fluxnet/agent/internal/coordclock"
 	"fluxnet/agent/internal/identity"
 	"fluxnet/agent/internal/quota"
 	"fluxnet/pkg/protocol"
@@ -58,6 +59,7 @@ const generic404HTML = "<html>\r\n<head><title>404 Not Found</title></head>\r\n<
 // with pre-TLS IP filtering, rate/concurrency limiting, one-time HMAC hash paths,
 // ECDSA P-256 SPKI pinning, hot port switching, and 64KB chunk streaming (§3.2, §4.1–§4.7).
 type Engine struct {
+	Clock      coordclock.Clock
 	id         *identity.Identity
 	quota      *quota.Guard
 	coordPub   ed25519.PublicKey
@@ -90,7 +92,7 @@ type Engine struct {
 
 func NewEngine(id *identity.Identity, q *quota.Guard, listenAddr string) *Engine {
 	bindHost, _, _ := net.SplitHostPort(listenAddr)
-	return &Engine{
+	e := &Engine{
 		id:         id,
 		quota:      q,
 		listenAddr: listenAddr,
@@ -111,6 +113,10 @@ func NewEngine(id *identity.Identity, q *quota.Guard, listenAddr string) *Engine
 		lastFailFlush: time.Now(),
 		pending:       make(map[string]*pendingTask),
 	}
+	if q != nil {
+		q.SetClock(e.Clock.Now)
+	}
+	return e
 }
 
 func (e *Engine) SetCoordinatorPubKey(pub ed25519.PublicKey) {
@@ -625,7 +631,7 @@ func (e *Engine) ExecuteTaskWithProgress(ctx context.Context, assign protocol.Ta
 	if len(coordPub) != ed25519.PublicKeySize {
 		return TaskResult{TaskID: tok.TaskID, Stage: "handshake", Err: errors.New("missing coordinator public key")}
 	}
-	if err := tok.Verify(coordPub, time.Now()); err != nil {
+	if err := tok.Verify(coordPub, e.Clock.Now()); err != nil {
 		return TaskResult{TaskID: tok.TaskID, Stage: "handshake", Err: fmt.Errorf("invalid task token: %w", err)}
 	}
 	if err := e.quota.ReserveTask(tok.TaskID, tok.TotalBytes); err != nil {
@@ -658,10 +664,7 @@ func (e *Engine) ExecuteTaskWithProgress(ctx context.Context, assign protocol.Ta
 		if ready != nil {
 			ready()
 		}
-		deadline := time.Until(time.Unix(tok.ExpiresUnix, 0))
-		if deadline <= 0 {
-			deadline = 5 * time.Second
-		}
+		deadline := time.Until(e.Clock.Deadline(tok.ExpiresUnix))
 		timer := time.NewTimer(deadline)
 		defer timer.Stop()
 		select {
@@ -706,7 +709,7 @@ func (e *Engine) dialHashPath(ctx context.Context, assign protocol.TaskAssignPay
 		return TaskResult{TaskID: tok.TaskID, Stage: "dial", Telemetry: &protocol.TransferTelemetry{}, Err: err}
 	}
 	dialer := e.newOutboundDialer(tok.AddressFamily)
-	tlsCfg := protocol.NewPinnedClientTLSConfig(e.id.ClientTLSCert, assign.PeerSPKISHA256)
+	tlsCfg := protocol.NewPinnedClientTLSConfigWithClock(e.id.ClientTLSCert, e.Clock.Now, assign.PeerSPKISHA256)
 	dialStarted := time.Now()
 	raw, err := dialer.DialContext(ctx, outboundDialNetwork(tok.AddressFamily, devMode), assign.PeerAddr)
 	dialMs := int(time.Since(dialStarted).Milliseconds())
@@ -717,7 +720,7 @@ func (e *Engine) dialHashPath(ctx context.Context, assign protocol.TaskAssignPay
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { _ = raw.Close() })
 	defer stop()
-	_ = conn.SetDeadline(time.Unix(tok.ExpiresUnix, 0))
+	_ = conn.SetDeadline(e.Clock.Deadline(tok.ExpiresUnix))
 	handshake := TaskResult{TaskID: tok.TaskID, Stage: "handshake", Telemetry: &protocol.TransferTelemetry{DialMs: &dialMs}}
 	if err := conn.HandshakeContext(ctx); err != nil {
 		handshake.Err = err
@@ -773,7 +776,7 @@ func (e *Engine) dialLegacy(ctx context.Context, assign protocol.TaskAssignPaylo
 		expectedPeerID = tok.SenderNodeID
 	}
 	dialer := e.newOutboundDialer(tok.AddressFamily)
-	tlsCfg := protocol.NewNodeClientTLSConfig(e.id.TLSCert, expectedPeerID, protocol.ALPNData)
+	tlsCfg := protocol.NewNodeClientTLSConfigWithClock(e.id.TLSCert, expectedPeerID, protocol.ALPNData, e.Clock.Now)
 	dialStarted := time.Now()
 	raw, err := dialer.DialContext(ctx, outboundDialNetwork(tok.AddressFamily, devMode), assign.PeerAddr)
 	dialMs := int(time.Since(dialStarted).Milliseconds())
@@ -784,7 +787,7 @@ func (e *Engine) dialLegacy(ctx context.Context, assign protocol.TaskAssignPaylo
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { _ = raw.Close() })
 	defer stop()
-	_ = conn.SetDeadline(time.Unix(tok.ExpiresUnix, 0))
+	_ = conn.SetDeadline(e.Clock.Deadline(tok.ExpiresUnix))
 	handshake := TaskResult{TaskID: tok.TaskID, Stage: "handshake", Telemetry: &protocol.TransferTelemetry{DialMs: &dialMs}}
 	if err := conn.HandshakeContext(ctx); err != nil {
 		handshake.Err = err
@@ -870,7 +873,7 @@ func (e *Engine) handleIncoming(rawConn net.Conn) {
 		e.respondGeneric404(tlsConn, remoteIP, "no_coord_pub")
 		return
 	}
-	now := time.Now()
+	now := e.Clock.Now()
 	if err := tok.Verify(coordPub, now); err != nil {
 		e.respondGeneric404(tlsConn, remoteIP, "bad_token_sig")
 		return
@@ -881,7 +884,7 @@ func (e *Engine) handleIncoming(rawConn net.Conn) {
 	}
 
 	// Constant-time match req.URL.Path against pending tasks & active endpoint secrets (§4.3)
-	matchedTaskID := e.matchPendingHashPath(req.URL.Path, now)
+	matchedTaskID := e.matchPendingHashPath(req.URL.Path)
 	if matchedTaskID == "" || matchedTaskID != tok.TaskID {
 		e.respondGeneric404(tlsConn, remoteIP, "path_mismatch")
 		return
@@ -927,7 +930,7 @@ func (e *Engine) handleIncoming(rawConn net.Conn) {
 	}()
 	defer close(watchDone)
 
-	_ = tlsConn.SetDeadline(time.Unix(tok.ExpiresUnix, 0))
+	_ = tlsConn.SetDeadline(e.Clock.Deadline(tok.ExpiresUnix))
 	upgradeResp := fmt.Sprintf(
 		"HTTP/1.1 101 Switching Protocols\r\nUpgrade: %s\r\nConnection: Upgrade\r\n\r\n",
 		protocol.UpgradeProtocolName,
@@ -956,13 +959,12 @@ func (e *Engine) handleHashPathProbe(conn *tls.Conn, remoteIP string, req *http.
 		e.respondGeneric404(conn, remoteIP, "probe_bad_hdr")
 		return
 	}
-	now := time.Now().UTC()
-	delta := now.Unix() - tsUnix
+	delta := e.Clock.ProbeNow().Unix() - tsUnix
 	if delta < -60 || delta > 60 {
 		e.respondGeneric404(conn, remoteIP, "probe_skew")
 		return
 	}
-	secrets := e.id.ActiveEndpointSecrets(now)
+	secrets := e.id.ActiveEndpointSecrets()
 	matched := false
 	for _, sec := range secrets {
 		want := protocol.ComputeProbePath(sec, nonce, tsUnix)
@@ -987,8 +989,8 @@ func (e *Engine) handleHashPathProbe(conn *tls.Conn, remoteIP string, req *http.
 	_, _ = io.WriteString(conn, resp)
 }
 
-func (e *Engine) matchPendingHashPath(reqPath string, now time.Time) string {
-	secrets := e.id.ActiveEndpointSecrets(now)
+func (e *Engine) matchPendingHashPath(reqPath string) string {
+	secrets := e.id.ActiveEndpointSecrets()
 	if len(secrets) == 0 {
 		return ""
 	}
@@ -1048,7 +1050,7 @@ func (b *bufferedConn) Read(p []byte) (int, error) {
 }
 
 func (e *Engine) transfer(ctx context.Context, conn net.Conn, assign protocol.TaskAssignPayload) TaskResult {
-	ctx, cancel := context.WithDeadline(ctx, time.Unix(assign.Token.ExpiresUnix, 0))
+	ctx, cancel := context.WithDeadline(ctx, e.Clock.Deadline(assign.Token.ExpiresUnix))
 	defer cancel()
 	if assign.Role == "sender" {
 		return e.sendStream(ctx, conn, assign)

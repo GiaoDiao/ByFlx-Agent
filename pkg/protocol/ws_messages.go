@@ -100,6 +100,8 @@ type AuthAckPayload struct {
 }
 
 type HeartbeatPayload struct {
+	SyncedTimeMs     int64          `json:"synced_time_ms,omitempty"`
+	TimeNonce        string         `json:"time_nonce,omitempty"`
 	Status           string         `json:"status"` // "idle" | "busy" | "quota_sleep"
 	RemDailyBytes    uint64         `json:"rem_daily_bytes"`
 	RemMonthlyBytes  uint64         `json:"rem_monthly_bytes"`
@@ -107,6 +109,11 @@ type HeartbeatPayload struct {
 	UsedMonthlyBytes uint64         `json:"used_monthly_bytes"`
 	HostBusy         bool           `json:"host_busy"`
 	Quota            *QuotaSnapshot `json:"quota,omitempty"`
+}
+
+type TimeSyncReply struct {
+	Nonce        string `json:"nonce"`
+	ServerTimeMs int64  `json:"server_time_ms"`
 }
 
 // QuotaSnapshot accompanies remaining bytes that already include local reservations.
