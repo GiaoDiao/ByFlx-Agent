@@ -3,7 +3,8 @@
 .SYNOPSIS
   ByFlx Agent — Official Hardened Windows Installer & Upgrader (byflx.com · §6.4 / §8.5)
 .DESCRIPTION
-  Copy the one-use installation command from the console.
+  Run the console installation command again to replace the program, task and
+  pending ticket without resetting the node identity, quota or receipts.
 #>
 param(
   [string]$Server = $(if ($env:SERVER_URL) { $env:SERVER_URL } else { "wss://edge.byflx.com/ws/agent" }),
@@ -93,6 +94,40 @@ function Assert-SafePurgePath([string]$PathToCheck, [string]$Label) {
   return $full
 }
 
+function Get-NormalizedTaskPath([string]$PathValue) {
+  if ([string]::IsNullOrWhiteSpace($PathValue)) { return "" }
+  $FullPath = [System.IO.Path]::GetFullPath($PathValue)
+  $Trimmed = $FullPath.TrimEnd('\', '/')
+  if ($Trimmed -match '^[A-Za-z]:$') { return "$Trimmed\" }
+  return $Trimmed
+}
+
+# Reuse the paths and local security policy from our task on a normal reinstall.
+# Never evaluate the task's command line or reuse its server URL/ticket.
+if (-not ($Upgrade -or $Uninstall -or $Purge)) {
+  $ExistingTask = Get-ScheduledTask -TaskPath '\' -TaskName $TaskName -ErrorAction SilentlyContinue
+  foreach ($ExistingAction in $ExistingTask.Actions) {
+    if ($ExistingAction.Execute -ne (Join-Path $InstallDir 'byflx-agent.exe')) { continue }
+    $PreviousArgs = $ExistingAction.Arguments
+    if (!$PSBoundParameters.ContainsKey('DataDir') -and !$env:DATA_DIR -and $PreviousArgs -match '(?:^|\s)-data-dir\s+"([^"]+)"') {
+      $PreviousData = Get-NormalizedTaskPath $Matches[1]
+      if ($PreviousData -ne $ExistingAction.WorkingDirectory -or $PreviousData -eq [IO.Path]::GetPathRoot($PreviousData)) {
+        throw 'Unexpected previous Agent data directory. Supply -DataDir explicitly.'
+      }
+      $DataDir = $PreviousData
+    }
+    if (!$PSBoundParameters.ContainsKey('TlsCert') -and !$TlsCert -and $PreviousArgs -match '(?:^|\s)-tls-cert\s+"([^"]+)"') {
+      $TlsCert = $Matches[1]
+    }
+    if (!$PSBoundParameters.ContainsKey('TlsKey') -and !$TlsKey -and $PreviousArgs -match '(?:^|\s)-tls-key\s+"([^"]+)"') {
+      $TlsKey = $Matches[1]
+    }
+    if (!$PSBoundParameters.ContainsKey('NoRemoteUpgrade') -and $PreviousArgs -match '(?:^|\s)-allow-remote-upgrade=false(?:\s|$)') {
+      $NoRemoteUpgrade = $true
+    }
+  }
+}
+
 Assert-SafeParam -Name "ReleaseBase" -Value $ReleaseBase
 if ($ReleaseBase -and $ReleaseBase -notmatch '^https://' -and !($Dev -and $ReleaseBase -match '^http://(localhost|127\.0\.0\.1|\[::1\])(:[0-9]+)?/')) { throw 'ReleaseBase must use HTTPS.' }
 Assert-SafeParam -Name "Server" -Value $Server
@@ -123,14 +158,6 @@ if (-not [string]::IsNullOrWhiteSpace($ReleasePubKey2) -and ($ReleasePubKey2 -no
 }
 
 $InstallDir = [System.IO.Path]::GetFullPath($InstallDir)
-function Get-NormalizedTaskPath([string]$PathValue) {
-  if ([string]::IsNullOrWhiteSpace($PathValue)) { return "" }
-  $FullPath = [System.IO.Path]::GetFullPath($PathValue)
-  $Trimmed = $FullPath.TrimEnd('\', '/')
-  if ($Trimmed -match '^[A-Za-z]:$') { return "$Trimmed\" }
-  return $Trimmed
-}
-
 function ConvertTo-QuotedTaskPath([string]$PathValue) {
   # Double trailing backslashes for a quoted drive root (e.g. "C:\\").
   return '"' + ($PathValue -replace '(\\+)$', '$1$1') + '"'
@@ -201,7 +228,18 @@ if (-not $Upgrade) {
   }
 }
 if (-not $Upgrade) {
-  if ($Ticket -cnotmatch '^BF[a-f0-9]{64}$' -and ($Ticket -or !(Test-Path -LiteralPath (Join-Path $DataDir 'fluxnet.key')))) {
+  $Identity = Get-Item -LiteralPath (Join-Path $DataDir 'fluxnet.key') -Force -ErrorAction SilentlyContinue
+  if ($Identity) {
+    if ($Identity.PSIsContainer -or !$Identity.Length -or ($Identity.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+      throw 'Restore the existing node identity before reinstalling.'
+    }
+    Write-Info "Reinstalling in place; keeping the node identity and usage data in $DataDir."
+  } else {
+    foreach ($File in 'quota.json','pending_receipts.json','endpoint.key','endpoint.meta.json') {
+      if (Test-Path -LiteralPath (Join-Path $DataDir $File)) { throw 'Missing node identity. Restore fluxnet.key before reinstalling.' }
+    }
+  }
+  if ($Ticket -cnotmatch '^BF[a-f0-9]{64}$' -and ($Ticket -or !$Identity)) {
     throw 'Copy a fresh installation command from the console.'
   }
 }
@@ -548,6 +586,11 @@ function Join-ByteArrays([byte[]]$First, [byte[]]$Second) {
   Stop-ByFlxAgent
   try {
     Copy-Item -Force $Extracted.FullName $BinPath
+    if (!$Upgrade -and $Ticket) {
+      # Use the verified, staged executable rather than an existing service-writable binary.
+      $Ticket | & $Extracted.FullName -data-dir $DataDir -prepare-ticket
+      if ($LASTEXITCODE -ne 0) { throw "Failed to prepare the replacement installation ticket." }
+    }
   } catch {
     if ($WasTaskRunning -and (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue)) {
       Start-ScheduledTask -TaskName $TaskName
@@ -570,11 +613,6 @@ if ($Upgrade) {
 }
 
 $AllowRemote = if ($NoRemoteUpgrade) { "false" } else { "true" }
-if ($Ticket) {
-  $TempTicket = Join-Path $DataDir ([IO.Path]::GetRandomFileName())
-  [IO.File]::WriteAllText($TempTicket,$Ticket,[Text.Encoding]::ASCII)
-  Move-Item -LiteralPath $TempTicket -Destination (Join-Path $DataDir 'install.ticket') -Force
-}
 $StatusFile = Join-Path $DataDir 'status.json'
 Remove-Item -LiteralPath $StatusFile -Force -ErrorAction SilentlyContinue
 

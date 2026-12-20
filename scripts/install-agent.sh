@@ -66,7 +66,6 @@ SET_DEV=0
 SET_SERVER=0
 SET_TLS_CERT=0
 SET_TLS_KEY=0
-SET_NO_REMOTE_UP=0
 log()  { printf "\033[1;36m[ByFlx]\033[0m %s\n" "$*"; }
 warn() { printf "\033[1;33m[ByFlx WARN]\033[0m %s\n" "$*" >&2; }
 err()  { printf "\033[1;31m[ByFlx ERROR]\033[0m %s\n" "$*" >&2; exit 1; }
@@ -75,6 +74,8 @@ usage() {
   cat <<'EOF'
 ByFlx Agent: copy the fixed account installation command from the console.
 Auto-detects systemd, OpenRC, launchd or Docker Compose.
+Run again to replace the program, service configuration and ticket in place.
+The node identity, quota and pending receipts stay in the existing data directory.
 Manage bandwidth, quotas and task limits in the console.
 
 Options:
@@ -170,7 +171,7 @@ while [ "$#" -gt 0 ]; do
       DEV_MODE="true"; SET_DEV=1; CONFIG_FLAGS_PASSED=1; shift ;;
     --no-remote-upgrade)
       reject_flag_val "$opt_name" "$has_eq"
-      ALLOW_REMOTE_UPGRADE="false"; SET_NO_REMOTE_UP=1; CONFIG_FLAGS_PASSED=1; shift ;;
+      ALLOW_REMOTE_UPGRADE="false"; CONFIG_FLAGS_PASSED=1; shift ;;
     --docker)
       reject_flag_val "$opt_name" "$has_eq"
       DOCKER_MODE=true; shift ;;
@@ -604,15 +605,16 @@ extract_manifest_sha256() {
   ' "$manifest_file"
 }
 
-write_ticket() {
+write_ticket() (
   [ -n "$TICKET" ] || return 0
   local temp
   temp="$(mktemp "$DATA_DIR/.ticket.XXXXXXXX")"
+  trap 'rm -f -- "$temp"' EXIT
   printf '%s' "$TICKET" > "$temp"
   chmod 0600 "$temp"
   chown "$SERVICE_USER" "$temp"
   mv -f "$temp" "$DATA_DIR/install.ticket"
-}
+)
 
 wait_for_probe_result() {
   local status_file="${DATA_DIR}/status.json"
@@ -1137,13 +1139,54 @@ fix_agent_env_perms() {
   fi
 }
 
-write_systemd_service() {
+# Read only known, validated settings. Never source an installed env file as root.
+keep_native_settings() {
+  local env_file="$CONFIG_DIR/agent.env" installed_remote
+  [ -f "$env_file" ] || return 0
+  installed_remote="$(sed -n 's/^ALLOW_REMOTE_UPGRADE=//p' "$env_file" | tail -n 1)"
+  if [ "$installed_remote" = false ] || [ "$installed_remote" = '"false"' ]; then
+    ALLOW_REMOTE_UPGRADE=false
+  fi
+  [ "$ACTION" = install ] || return 0
+  if [ "$SET_TLS_CERT" = 0 ] && [ -z "$TLS_CERT_FILE" ]; then
+    TLS_CERT_FILE="$(sed -n 's/^TLS_CERT_FILE=//p' "$env_file" | tail -n 1)"
+    validate_optional_file_path --tls-cert "$TLS_CERT_FILE"
+  fi
+  if [ "$SET_TLS_KEY" = 0 ] && [ -z "$TLS_KEY_FILE" ]; then
+    TLS_KEY_FILE="$(sed -n 's/^TLS_KEY_FILE=//p' "$env_file" | tail -n 1)"
+    validate_optional_file_path --tls-key "$TLS_KEY_FILE"
+  fi
+}
+
+# Stop only after the new binary is verified. The old process removes its
+# ticket on authentication and may otherwise consume the replacement ticket.
+stop_native_for_reinstall() {
+  if [ "$OS" = darwin ]; then
+    if launchctl print system/com.byflx.agent >/dev/null 2>&1; then
+      launchctl bootout system/com.byflx.agent
+      resume=(launchctl bootstrap system /Library/LaunchDaemons/com.byflx.agent.plist)
+    fi
+  elif has_systemd; then
+    if [ -f "$UNIT_PATH" ]; then
+      if systemctl is-active --quiet "$SERVICE_NAME"; then resume=(systemctl start "$SERVICE_NAME"); fi
+      systemctl stop "$SERVICE_NAME"
+    fi
+  elif has_openrc && [ -x /etc/init.d/byflx-agent ] && rc-service byflx-agent status >/dev/null 2>&1; then
+    rc-service byflx-agent stop
+    resume=(rc-service byflx-agent start)
+  fi
+}
+
+write_systemd_service() (
   mkdir -p "$DATA_DIR" "$CONFIG_DIR"
   chmod 0700 "$DATA_DIR"
   chmod 0750 "$CONFIG_DIR"
 
   local env_file="${CONFIG_DIR}/agent.env"
-  local tmp_env="${env_file}.tmp.$$"
+  local tmp_env
+  local -a resume=()
+  tmp_env="$(mktemp "$CONFIG_DIR/.agent.env.XXXXXXXX")"
+  trap 'rm -f -- "$tmp_env"; if [ "${resume[0]:-}" ]; then "${resume[@]}" || warn "Could not restart the previous service."; fi' EXIT
   (
     umask 077
     {
@@ -1157,6 +1200,7 @@ write_systemd_service() {
       printf 'TLS_KEY_FILE=%s\n' "$TLS_KEY_FILE"
     } > "$tmp_env"
   )
+  stop_native_for_reinstall
   mv -f "$tmp_env" "$env_file"
 
   fix_agent_env_perms
@@ -1228,8 +1272,8 @@ WantedBy=multi-user.target
 EOF
     systemctl daemon-reload
     systemctl enable "$SERVICE_NAME" >/dev/null 2>&1
-    rm -f "${DATA_DIR}/status.json"
     systemctl restart "$SERVICE_NAME"
+    resume=()
     sleep 1
     if systemctl is-active --quiet "$SERVICE_NAME"; then
       log "Service ${SERVICE_NAME} is running as non-root user '${SERVICE_USER}'!"
@@ -1240,7 +1284,6 @@ EOF
     fi
   elif [ "$OS" = darwin ]; then
     local plist=/Library/LaunchDaemons/com.byflx.agent.plist
-    launchctl bootout system/com.byflx.agent 2>/dev/null || true
     /usr/bin/plutil -create xml1 "$plist"
     /usr/bin/plutil -insert Label -string com.byflx.agent "$plist"
     /usr/bin/plutil -insert UserName -string "$SERVICE_USER" "$plist"
@@ -1254,6 +1297,7 @@ EOF
     /usr/bin/plutil -insert KeepAlive -bool YES "$plist"
     chmod 0644 "$plist"
     launchctl bootstrap system "$plist"
+    resume=()
     wait_for_probe_result
   elif has_openrc; then
     cat > /etc/init.d/byflx-agent <<EOF
@@ -1266,13 +1310,14 @@ depend() { need net; }
 while IFS='=' read -r key value; do export "\$key=\$value"; done < "$env_file"
 EOF
     chmod 0755 /etc/init.d/byflx-agent
-    rc-update add byflx-agent default
-    rc-service byflx-agent restart
+    [ -L /etc/runlevels/default/byflx-agent ] || rc-update add byflx-agent default
+    rc-service byflx-agent start
+    resume=()
     wait_for_probe_result
   else
     err "No supported service manager detected."
   fi
-}
+)
 
 require_root
 resolve_install_layout
@@ -1289,6 +1334,7 @@ if [ "$DOCKER_MODE" = true ]; then
 fi
 [ ! -f "$DOCKER_DIR/compose.yaml" ] || err "Use --docker to update this installation, or $MANAGER_PATH purge to remove it."
 
+if [ "$ACTION" = install ] || [ "$ACTION" = upgrade ]; then keep_native_settings; fi
 case "$ACTION" in
   uninstall)
     uninstall_agent "false"
@@ -1313,12 +1359,6 @@ case "$ACTION" in
         ws://*) validate_server_url "$current_server" "$current_dev" ;;
       esac
     fi
-    if [ "$SET_NO_REMOTE_UP" -eq 0 ] && [ -f "${CONFIG_DIR}/agent.env" ]; then
-      installed_remote="$(sed -n 's/^ALLOW_REMOTE_UPGRADE=//p' "${CONFIG_DIR}/agent.env" | tail -n 1)"
-      if [ "$installed_remote" = "false" ] || [ "$installed_remote" = '"false"' ]; then
-        ALLOW_REMOTE_UPGRADE="false"
-      fi
-    fi
     install_binary
     install_manager
     if [ -f "$UNIT_PATH" ] && command -v systemctl >/dev/null 2>&1; then
@@ -1334,6 +1374,14 @@ case "$ACTION" in
     [ -n "$TICKET" ] || [ -f "$DATA_DIR/fluxnet.key" ] || err "Copy an installation command from the console."
     if [ "$OS" = linux ] && ! has_systemd && ! has_openrc; then
       err "Native installation requires systemd or OpenRC. Existing data has not been changed."
+    fi
+    if [ -e "$DATA_DIR/fluxnet.key" ] || [ -L "$DATA_DIR/fluxnet.key" ]; then
+      [ -f "$DATA_DIR/fluxnet.key" ] && [ -s "$DATA_DIR/fluxnet.key" ] && [ ! -L "$DATA_DIR/fluxnet.key" ] || err "Restore the existing node identity before reinstalling."
+      log "Reinstalling in place; keeping the node identity and usage data in $DATA_DIR."
+    else
+      for file in quota.json pending_receipts.json endpoint.key endpoint.meta.json; do
+        if [ -e "$DATA_DIR/$file" ] || [ -L "$DATA_DIR/$file" ]; then err "Missing node identity. Restore fluxnet.key before reinstalling."; fi
+      done
     fi
     log "Using native Agent ($OS/$ARCH)."
     install_binary
