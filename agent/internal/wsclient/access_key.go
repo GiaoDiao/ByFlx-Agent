@@ -1,7 +1,6 @@
 package wsclient
 
 import (
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -15,7 +14,6 @@ import (
 const (
 	accessKeyFilename = "access.key"
 	accessKeyLength   = 32
-	installTicketLen  = 66
 )
 
 // ErrAccessKeyRequired is returned when neither an explicit access key nor a
@@ -25,16 +23,20 @@ var ErrAccessKeyRequired = errors.New("installation ticket required: copy the ac
 
 // IsInstallTicket distinguishes enrollment tickets from login keys that start with BF.
 func IsInstallTicket(raw string) bool {
-	if len(raw) != installTicketLen || !strings.HasPrefix(raw, "BF") {
-		return false
-	}
-	_, err := hex.DecodeString(raw[2:])
-	return err == nil
+	return protocol.NormalizeInstallTicket(raw) != ""
 }
 
-// ValidateAccessKeyFormat checks both supported credential formats.
+// ValidateAccessKeyFormat accepts both one-time codes and long-lived keys on the wire.
 func ValidateAccessKeyFormat(key string) error {
-	if IsInstallTicket(key) {
+	if protocol.IsInstallCode(key) {
+		return nil
+	}
+	return validatePersistentKey(key)
+}
+
+// Temporary codes belong in install.ticket, never the persistent access.key.
+func validatePersistentKey(key string) error {
+	if len(key) > accessKeyLength && IsInstallTicket(key) {
 		return nil
 	}
 	if len(key) != accessKeyLength {
@@ -90,14 +92,14 @@ func ReadSavedAccessKey(dataDir string) (string, error) {
 	if key == "" {
 		return "", ErrAccessKeyRequired
 	}
-	if err := ValidateAccessKeyFormat(key); err != nil {
+	if err := validatePersistentKey(key); err != nil {
 		return "", fmt.Errorf("invalid %s: %w", accessKeyFilename, err)
 	}
 	return key, nil
 }
 
 func saveAccessKey(dataDir, key string) error {
-	if err := ValidateAccessKeyFormat(key); err != nil {
+	if err := validatePersistentKey(key); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {

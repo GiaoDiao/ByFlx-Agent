@@ -355,8 +355,8 @@ jobs:
           cat > /tmp/release-notes.md <<EOF
           ## ByFlx Agent \`${VERSION}\`
 
-          > **接入前置要求 / Prerequisite**：已禁用长期密钥安装。请先在 [https://byflx.com](https://byflx.com) 注册账号，并从控制台复制该账号固定的 \`BF...\` 安装命令。
-          > Long-lived key installation is disabled. Register at [https://byflx.com](https://byflx.com) first, then copy the fixed per-account \`BF...\` installation command from the console.
+          > **接入前置要求 / Prerequisite**：已禁用长期密钥安装。请先在 [https://byflx.com](https://byflx.com) 注册账号，并从控制台复制带有 7 位一次性票据的安装命令。票据区分大小写，10 分钟内有效，每台机器单独生成。
+          > Long-lived key installation is disabled. Register at [https://byflx.com](https://byflx.com) first, then copy a fresh installation command for each node. The 7-character code is case-sensitive, single-use and valid for 10 minutes.
 
           - **Integrity / 完整性**: ${SIG_STATUS}
           - **Release Signing PubKey (\`AGENT_RELEASE_PUBKEY_1\`)**: \`${PUB1:-not-configured}\`

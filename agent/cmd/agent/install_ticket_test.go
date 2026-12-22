@@ -1,11 +1,28 @@
 package main
 
 import (
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"fluxnet/pkg/protocol"
 )
+
+func TestNativeInstallCodeRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	// PowerShell pipes a line ending. A reinstall must replace the old code
+	// without changing case, even if only one character differs.
+	for _, code := range []string{"Ab3Xy9Z", "ab3Xy9Z"} {
+		if err := prepareBinding(dir, strings.NewReader(code+"\r\n")); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := loadInstallTicket(dir, false); err != nil || got != code {
+			t.Fatal("native installer changed the pairing code", err)
+		}
+	}
+}
 
 func TestDockerInstallTicketLifecycle(t *testing.T) {
 	dir := t.TempDir()
@@ -20,6 +37,8 @@ func TestDockerInstallTicketLifecycle(t *testing.T) {
 		}
 	}
 	read(first, first)
+	mac, _ := hex.DecodeString(first[2:])
+	read(protocol.EncodeInstallTicket(mac), first) // Same pending account, new spelling.
 	if err := os.WriteFile(filepath.Join(dir, "fluxnet.key"), []byte("fixture"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -35,11 +54,26 @@ func TestDockerInstallTicketLifecycle(t *testing.T) {
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	read(second, second)
-	read("", second)
+	mac, _ = hex.DecodeString(second[2:])
+	compact := protocol.EncodeInstallTicket(mac)
+	read(compact, compact)
+	read(second, compact)
+	read("", compact)
 	if _, err := os.Stat(path); err != nil {
 		t.Fatal("Docker restart did not preserve the fixed ticket")
 	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	read("Ax3eP8W", "Ax3eP8W")
+	read("Ax3eP8W", "Ax3eP8W") // Pending: retry before the first auth_ack.
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	read("Ax3eP8W", "") // Successful bind: reconnect by identity, even after expiry.
+	read("n2W8qJ9", "n2W8qJ9")
+	read("F76se3B", "F76se3B") // Explicit new command replaces an expired pending code.
+	read("", "F76se3B")
 }
 
 func TestDockerInstallTicketFailsClosed(t *testing.T) {

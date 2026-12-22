@@ -239,7 +239,7 @@ if (-not $Upgrade) {
       if (Test-Path -LiteralPath (Join-Path $DataDir $File)) { throw 'Missing node identity. Restore fluxnet.key before reinstalling.' }
     }
   }
-  if ($Ticket -cnotmatch '^BF[a-f0-9]{64}$' -and ($Ticket -or !$Identity)) {
+  if ($Ticket -cnotmatch '^([A-Za-z0-9]{7}|BF([A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]|[a-f0-9]{64}))\z' -and ($Ticket -or !$Identity)) {
     throw 'Copy a fresh installation command from the console.'
   }
 }

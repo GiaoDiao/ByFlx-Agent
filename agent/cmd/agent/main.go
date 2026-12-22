@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"flag"
 	"fmt"
@@ -51,7 +52,7 @@ func main() {
 		tlsKeyFile    = flag.String("tls-key", os.Getenv("TLS_KEY_FILE"), "Optional custom TLS private key PEM file (BYOC mode)")
 		coordProbeIPs = flag.String("coord-probe-ips", os.Getenv("COORD_PROBE_IPS"), "Optional comma-separated Coordinator outbound probe IPs (for CDN/reverse-proxy setups)")
 		dataDir       = flag.String("data-dir", envOr("DATA_DIR", "./data"), "Persistent node identity and quota directory")
-		prepareTicket = flag.Bool("prepare-ticket", false, "Read the account BF installation ticket from stdin for a Docker volume")
+		prepareTicket = flag.Bool("prepare-ticket", false, "Read an installation code from stdin for a Docker volume")
 		managed       = flag.Bool("managed", false, "Wait for explicit service restart after access rejection")
 		geoHint       = flag.String("geo-hint", os.Getenv("GEO_HINT"), "Optional city geo hint for local dev")
 	)
@@ -206,6 +207,7 @@ func loadInstallTicket(dir string, docker bool) (string, error) {
 	}
 	pending := strings.TrimSpace(string(raw))
 	_, err = os.Stat(filepath.Join(dir, "fluxnet.key"))
+	hasIdentity := err == nil
 	if errors.Is(err, os.ErrNotExist) {
 		for _, name := range []string{"quota.json", "pending_receipts.json", "endpoint.key"} {
 			if _, e := os.Stat(filepath.Join(dir, name)); !errors.Is(e, os.ErrNotExist) {
@@ -218,22 +220,41 @@ func loadInstallTicket(dir string, docker bool) (string, error) {
 	} else if err != nil {
 		return "", fmt.Errorf("check node identity: %w", err)
 	} else if pending == "" && supplied == "" {
-		// Docker restores the original environment at each restart. A successful
-		// auth removes install.ticket; never re-enroll an existing identity then.
 		return "", nil
 	}
 	if supplied != "" {
-		if !wsclient.IsInstallTicket(supplied) {
+		ticket := protocol.NormalizeInstallTicket(supplied)
+		if ticket == "" {
 			return "", errors.New("invalid installation ticket")
 		}
-		if pending != "" {
-			if supplied != pending {
+		short := protocol.IsInstallCode(supplied)
+		// A new Docker command must be able to replace an expired short code.
+		// Never replace a pending legacy account credential this way.
+		if pending != "" && !(short && protocol.IsInstallCode(pending)) {
+			if ticket != protocol.NormalizeInstallTicket(pending) {
 				return "", errors.New("installation ticket does not match the pending account")
 			}
 			return pending, nil
 		}
-		if err := prepareBinding(dir, strings.NewReader(supplied)); err != nil {
-			return "", err
+		// Docker replays the original environment on every restart. A missing
+		// pending file after a successful bind means we must reconnect by
+		// identity, not re-submit the expired code. A new code still reinstalls.
+		marker := filepath.Join(dir, "docker-install.id")
+		fingerprint := fmt.Sprintf("%x", sha256.Sum256([]byte(supplied)))
+		if short && hasIdentity && pending == "" {
+			if previous, err := os.ReadFile(marker); err == nil && string(previous) == fingerprint {
+				return "", nil
+			}
+		}
+		if pending != supplied {
+			if err := prepareBinding(dir, strings.NewReader(supplied)); err != nil {
+				return "", err
+			}
+		}
+		if short {
+			if err := os.WriteFile(marker, []byte(fingerprint), 0600); err != nil {
+				return "", err
+			}
 		}
 		return supplied, nil
 	}

@@ -3,7 +3,7 @@
 Official public release repository for **ByFlx Agent** (`byflx.com`) — lightweight, non-root, offline-Ed25519-verified node agent for the ByFlx global traffic-sharing network.
 
 > **前置要求 / Prerequisite**
-> 本项目使用控制台为每个账号固定生成的安装票据（`BF...`），不接受长期账号密钥安装。
+> 安装请使用控制台生成的 7 位一次性票据（区分大小写，含英文字母和数字），不接受长期账号密钥安装。
 > 部署前请先前往 [https://byflx.com](https://byflx.com) 注册账号，并从控制台复制本次安装命令。
 
 ---
@@ -12,7 +12,7 @@ Official public release repository for **ByFlx Agent** (`byflx.com`) — lightwe
 
 1. 在 [ByFlx 控制台](https://byflx.com/console) 点击「复制安装命令」。
 2. 在目标机器的终端粘贴并执行一次。使用 root 或有 sudo / doas 权限的账号，无需手填版本、服务器、端口或限额。
-3. 在控制台确认节点上线。票据与账号绑定并长期固定，多个节点可以使用同一账号票据安装；请勿公开分享。
+3. 在控制台确认节点上线。7 位票据有效期为 10 分钟，仅用于绑定一个节点。安装另一台机器、重新安装或票据过期时，请重新生成命令。请勿公开分享。
 
 首次绑定时从主站继承「节点配置与套装 → 新节点默认配置」，包括带宽、日/月流量、单包上限、任务间隔和升级推送偏好。可在节点管理中单独修改限额。仅保存默认值不会覆盖已有节点。
 
@@ -38,7 +38,7 @@ Docker 默认仅出站，IPv6 取决于容器网络。受限 LXC 需具备可用
 
 控制台的「Docker 安装」命令直接运行 `ghcr.io/giaodiao/byflx-agent:latest`，不需要 Bash 或 Compose。使用有 Docker 权限的账号执行。容器名为 `byflx-agent`，身份和配额保存在命名卷 `byflx-data`，挂载到 `/data`。使用 `docker logs byflx-agent` 查看状态，使用 `docker restart byflx-agent` 重启。直接安装不会创建 `/opt/byflx/agent`，不要与脚本安装混用。
 
-`BYFLX_TICKET` 仅接受账号固定的 `BF...` 票据，不要使用账号登录密钥。该票据可以为同一账号绑定多个节点；命令历史及 Docker 容器配置可能保留该值，请勿公开分享。重启时已绑定的数据卷优先，不会重复初始化节点身份。
+`BYFLX_TICKET` 请使用控制台提供的安装票据，不要使用账号登录密钥。命令历史及 Docker 容器配置可能保留该值，请勿公开分享。成功绑定后，保留数据卷正常重启无需重新生成票据。旧版 `BF...` 票据仍可识别。
 
 ### 查看状态与管理
 

@@ -64,9 +64,9 @@ jobs:
           docker run --rm byflx-agent:smoke -version
           docker volume create byflx-agent-smoke >/dev/null
           trap 'docker rm -f byflx-agent-smoke >/dev/null 2>&1 || true; docker volume rm byflx-agent-smoke >/dev/null' EXIT
-          printf 'BF%064d' 0 | docker run --rm -i byflx-agent:smoke -prepare-ticket
+          printf '%s' 'aB72c8Z' | docker run --rm -i byflx-agent:smoke -prepare-ticket
           docker run -d --name byflx-agent-smoke --network none --read-only \
-            -e BYFLX_TICKET="$(printf 'BF%064d' 0)" \
+            -e BYFLX_TICKET=aB72c8Z \
             -v byflx-agent-smoke:/data \
             byflx-agent:smoke
           for i in {1..15}; do

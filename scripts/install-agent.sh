@@ -16,7 +16,7 @@ set -euo pipefail
 # ==============================================================================
 # ByFlx Agent installer: systemd, OpenRC, launchd or Docker Compose.
 #
-# Copy the fixed account installation command from the user console.
+# Copy a fresh installation command from the user console.
 TICKET=""
 RELEASE_BASE=""
 DEFAULT_REPO="__BYFLX_GITHUB_REPO__"
@@ -72,7 +72,7 @@ err()  { printf "\033[1;31m[ByFlx ERROR]\033[0m %s\n" "$*" >&2; exit 1; }
 
 usage() {
   cat <<'EOF'
-ByFlx Agent: copy the fixed account installation command from the console.
+ByFlx Agent: copy a fresh installation command from the console.
 Auto-detects systemd, OpenRC, launchd or Docker Compose.
 Run again to replace the program, service configuration and ticket in place.
 The node identity, quota and pending receipts stay in the existing data directory.
@@ -81,7 +81,7 @@ Manage bandwidth, quotas and task limits in the console.
 Options:
   --server <wss://...>         Coordinator WSS URL (default: wss://edge.byflx.com/ws/agent)
   --dev                       Allow loopback ws:// for local development
-  --ticket <ticket>            Fixed per-account BF installation ticket
+  --ticket <ticket>            7-character installation code from the console
   --release-base <https-url>   Base URL for the selected build
   --tls-cert <path>            Optional custom TLS certificate PEM (BYOC mode)
   --tls-key <path>             Optional custom TLS private key PEM (BYOC mode)
@@ -285,6 +285,11 @@ validate_release_pubkey() {
   fi
 }
 
+# Single-node pairing code or an existing full-length installer.
+valid_ticket() {
+  [[ "$1" =~ ^([A-Za-z0-9]{7}|BF([A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]|[0-9a-f]{64}))$ ]]
+}
+
 validate_repo "$REPO"
 validate_version "$VERSION"
 validate_mirror_url "$MIRROR"
@@ -293,7 +298,9 @@ validate_release_pubkey "$RELEASE_PUBKEY_2_HEX"
 if [ "$DEV_MODE" != true ] || [[ ! "$RELEASE_BASE" =~ ^http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?/ ]]; then
   validate_mirror_url "$RELEASE_BASE"
 fi
-if [ -n "$TICKET" ] && [[ ! "$TICKET" =~ ^BF[0-9a-f]{64}$ ]]; then err "Invalid ticket. Copy the installation command from the console."; fi
+if [ -n "$TICKET" ] && ! valid_ticket "$TICKET"; then
+  err "Invalid ticket. Copy the installation command from the console."
+fi
 validate_optional_file_path "--tls-cert" "$TLS_CERT_FILE"
 validate_optional_file_path "--tls-key" "$TLS_KEY_FILE"
 
@@ -715,7 +722,7 @@ uninstall_agent() {
   rmdir -- "$INSTALL_DIR" 2>/dev/null || true
   if [ "$purge" = "true" ]; then
     rm -f -- "$CONFIG_DIR/agent.env"
-    for file in install.ticket access.key coordinator.pin endpoint.key endpoint.meta.json fluxnet.key quota.json status.json tls.crt tls.key pending_receipts.json upgrade.pending .local_limits.sha256 .local_limits.pending; do
+    for file in install.ticket docker-install.id access.key coordinator.pin endpoint.key endpoint.meta.json fluxnet.key quota.json status.json tls.crt tls.key pending_receipts.json upgrade.pending .local_limits.sha256 .local_limits.pending; do
       rm -f -- "$DATA_DIR/$file"
     done
     rmdir -- "$CONFIG_DIR" 2>/dev/null || true
@@ -1034,6 +1041,11 @@ run_unprivileged_version_check() {
   fi
 }
 
+agent_archive_members() {
+  # BusyBox awk requires escaping the regex delimiter even inside a character class.
+  LC_ALL=C awk '/^(\.\/)?([^\/]+\/)?(byflx-agent|bytetide-agent)$/ {print}'
+}
+
 install_binary() (
   ensure_native_tools
   ensure_service_user
@@ -1103,7 +1115,7 @@ install_binary() (
 
   local member staged="${tmp_dir}/agent" version_output
   # Stream a single verified archive member into a root-created regular file.
-  member="$(tar -tzf "${tmp_dir}/${asset}" | LC_ALL=C awk '/^(\.\/)?([^/]+\/)?(byflx-agent|bytetide-agent)$/ {print}')"
+  member="$(tar -tzf "${tmp_dir}/${asset}" | agent_archive_members)"
   [[ -n "$member" && "$member" != *$'\n'* ]] || err "Expected exactly one Agent binary in the archive."
   tar -xOzf "${tmp_dir}/${asset}" -- "$member" > "$staged"
   chmod 0755 "$staged"
