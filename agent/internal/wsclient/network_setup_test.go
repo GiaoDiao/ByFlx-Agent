@@ -91,7 +91,7 @@ func TestNetworkCheckUsesOnlyOwnOrigin(t *testing.T) {
 	}
 }
 
-func TestReinstallDoesNotTouchDataBeforeConfirmation(t *testing.T) {
+func TestFreshInstallRequiresConfirmationAndIgnoresOldNetwork(t *testing.T) {
 	dir := t.TempDir()
 	saved := NetworkSettings{44444, 45555, 4}
 	if err := saved.save(dir); err != nil {
@@ -99,26 +99,69 @@ func TestReinstallDoesNotTouchDataBeforeConfirmation(t *testing.T) {
 	}
 	var out bytes.Buffer
 	w := NetworkWizard{Dir: dir, Mode: "install", Out: &out}
-	if got, e := w.choose(routeInfo{}, routeInfo{}); e != nil || got != saved {
-		t.Fatal(got, e)
+	if _, e := w.choose(routeInfo{}, routeInfo{}); e == nil || !strings.Contains(e.Error(), "交互确认") {
+		t.Fatal("non-interactive reinstall was not blocked", e)
 	}
 	w.Interactive = true
-	w.In = strings.NewReader("3\n")
+	w.In = strings.NewReader("n\n")
 	if _, e := w.choose(routeInfo{}, routeInfo{}); e == nil {
 		t.Fatal("cancel ignored")
 	}
-	w.In = strings.NewReader("2\n0\n")
+	w.In = strings.NewReader("\n0\n")
 	if got, e := w.choose(routeInfo{}, routeInfo{}); e != nil || got != (NetworkSettings{}) {
 		t.Fatal(got, e)
 	}
 	if got, e := LoadNetwork(dir); e != nil || got != saved {
-		t.Fatal(got, e)
+		t.Fatal("wizard mutated old network before installer reset", got, e)
 	}
 	WriteStatusSnapshot(dir, StatusSnapshot{PortManaged: true})
 	w.Mode = "edit"
 	w.In = strings.NewReader("0\n")
 	if _, e := w.choose(routeInfo{}, routeInfo{}); e == nil {
 		t.Fatal("managed port change not blocked")
+	}
+}
+
+func TestFreshInstallConfirmationVariants(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		answer  string
+		wantErr bool
+	}{
+		{name: "default yes", answer: "\n0\n"},
+		{name: "yes", answer: "yes\n0\n"},
+		{name: "uppercase yes", answer: "Y\n0\n"},
+		{name: "chinese yes", answer: "是\n0\n"},
+		{name: "no", answer: "no\n", wantErr: true},
+		{name: "uppercase no", answer: "N\n", wantErr: true},
+		{name: "chinese no", answer: "否\n", wantErr: true},
+		{name: "invalid then yes", answer: "maybe\ny\n0\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			saved := NetworkSettings{44444, 45555, 4}
+			if err := saved.save(dir); err != nil {
+				t.Fatal(err)
+			}
+			var out bytes.Buffer
+			w := NetworkWizard{
+				Dir:         dir,
+				Mode:        "install",
+				Interactive: true,
+				In:          strings.NewReader(tt.answer),
+				Out:         &out,
+			}
+			got, err := w.choose(routeInfo{}, routeInfo{})
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("got=%+v err=%v output=%s", got, err, out.String())
+			}
+			if savedGot, loadErr := LoadNetwork(dir); loadErr != nil || savedGot != saved {
+				t.Fatalf("old network changed: got=%+v err=%v", savedGot, loadErr)
+			}
+			if strings.HasPrefix(tt.name, "invalid") && !strings.Contains(out.String(), "请输入 Y/是") {
+				t.Fatalf("invalid input was not explained: %s", out.String())
+			}
+		})
 	}
 }
 

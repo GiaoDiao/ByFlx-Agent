@@ -59,6 +59,7 @@ ALLOW_REMOTE_UPGRADE="${ALLOW_REMOTE_UPGRADE:-true}"
 TLS_CERT_FILE="${TLS_CERT_FILE:-}"
 TLS_KEY_FILE="${TLS_KEY_FILE:-}"
 ACTION="install"
+FRESH_INSTALL=false
 DOCKER_MODE=false
 COMPOSE=()
 DOCKER_IMAGE="${BYFLX_AGENT_IMAGE:-}"
@@ -74,7 +75,7 @@ err()  { printf "\033[1;31m[ByFlx 错误]\033[0m %s\n" "$*" >&2; exit 1; }
 
 usage() {
   cat <<'EOF'
-ByFlx Agent · 请从控制台复制新的安装命令。原生重装保留身份、流量和待结算记录。
+ByFlx Agent · 请从控制台复制新的安装命令。原生覆盖安装会删除旧身份、配置、配额和流量记录。
   --ticket <票据>             区分大小写的 7 位安装码
   --port <端口>               公网端口[:本机端口]；0 仅出站；auto 使用平台默认
   --non-interactive           禁止交互，网络不明确时请同时指定 --port
@@ -89,7 +90,7 @@ ByFlx Agent · 请从控制台复制新的安装命令。原生重装保留身�
   --data-dir <绝对路径>       持久化数据目录
   --no-remote-upgrade         禁用远程升级
   --docker / --docker-image   使用 Docker Compose / 指定镜像
-  --upgrade                   升级程序，保留配置
+  --upgrade                   仅升级程序，保留配置和节点数据
   --uninstall                 卸载程序，保留数据
   --purge                     完全删除程序、配置和数据
   -h, --help                  显示帮助
@@ -795,7 +796,7 @@ select_install_mode() {
   if [ -f "$DOCKER_DIR/compose.yaml" ]; then
     DOCKER_MODE=true
   elif [ -e "$UNIT_PATH" ] || [ -e "$BIN_PATH" ] || [ -f "$CONFIG_DIR/agent.env" ] || [ -e "$DATA_DIR/fluxnet.key" ]; then
-    [ "$DOCKER_MODE" = false ] || err "检测到原生安装，请沿用原安装模式以保留节点身份。"
+    [ "$DOCKER_MODE" = false ] || err "检测到原生安装，请沿用原生安装模式；Docker 与原生安装不能混用。"
   elif [ "$DOCKER_MODE" = false ] && [ "$(uname -s)" = Linux ] && [ "$DEV_MODE" = false ]; then
     if { [ -f /etc/synoinfo.conf ] || [ -f /etc/config/uLinux.conf ]; } && command -v docker >/dev/null 2>&1; then
       DOCKER_MODE=true
@@ -925,13 +926,20 @@ native_transaction() (
           rm -f -- "$file"
         fi
       done
+      if [ -e "$transaction/data-reset" ]; then
+        rm -rf -- "$DATA_DIR"
+        if [ -e "$transaction/old-data" ]; then
+          mv -f -- "$transaction/old-data" "$DATA_DIR" || warn "请检查恢复数据目录：$DATA_DIR"
+        fi
+      fi
       if [ -e "$transaction/running" ]; then
         if [ "$OS" = darwin ]; then launchctl bootstrap system "$service_file"
         elif has_systemd; then systemctl daemon-reload && systemctl restart "$SERVICE_NAME"
         else rc-service "$SERVICE_NAME" restart; fi || warn "原服务未能自动恢复，请检查日志。"
       fi
     fi
-    rm -f -- "$transaction"/{0,1,2,3,4,5,network,changed,started,running,stopped}
+    rm -f -- "$transaction"/{0,1,2,3,4,5,network,changed,started,running,stopped,data-reset}
+    rm -rf -- "$transaction/old-data"
     rmdir "$transaction"
     exit "$rc"
   }
@@ -1311,11 +1319,13 @@ fix_agent_env_perms() {
 keep_native_settings() {
   local env_file="$CONFIG_DIR/agent.env" installed_remote
   [ -f "$env_file" ] || return 0
+  # A normal install is a fresh install. Only --upgrade may reuse the
+  # previous local policy and certificate paths.
+  [ "$ACTION" = upgrade ] || return 0
   installed_remote="$(sed -n 's/^ALLOW_REMOTE_UPGRADE=//p' "$env_file" | tail -n 1)"
   if [ "$installed_remote" = false ] || [ "$installed_remote" = '"false"' ]; then
     ALLOW_REMOTE_UPGRADE=false
   fi
-  [ "$ACTION" = install ] || return 0
   if [ "$SET_TLS_CERT" = 0 ] && [ -z "$TLS_CERT_FILE" ]; then
     TLS_CERT_FILE="$(sed -n 's/^TLS_CERT_FILE=//p' "$env_file" | tail -n 1)"
     validate_optional_file_path --tls-cert "$TLS_CERT_FILE"
@@ -1371,6 +1381,13 @@ write_systemd_service() (
   stop_native_for_reinstall
   if [ -n "${transaction:-}" ]; then
     if [ "${resume[0]:-}" ]; then touch "$transaction/running"; resume=(); fi
+    if [ "$FRESH_INSTALL" = true ] && [ -d "$DATA_DIR" ]; then
+      [ ! -L "$DATA_DIR" ] || err "数据目录不能是符号链接。"
+      mv -f -- "$DATA_DIR" "$transaction/old-data"
+      mkdir -p "$DATA_DIR"
+      chmod 0700 "$DATA_DIR"
+      touch "$transaction/data-reset"
+    fi
     for i in 4 5; do
       file="${files[$i]}"
       [ ! -L "$file" ] || err "不支持符号链接：$file"
@@ -1555,17 +1572,13 @@ case "$ACTION" in
     if [ "$OS" = "darwin" ]; then SERVICE_USER=nobody; fi
     [ -n "$SERVER_URL" ] || err "请指定主站地址 --server。"
     validate_server_url "$SERVER_URL"
-    [ -n "$TICKET" ] || [ -f "$DATA_DIR/fluxnet.key" ] || err "请从控制台复制安装命令。"
+    [ -n "$TICKET" ] || err "全新覆盖安装需要新的 7 位安装票据，请从控制台复制完整安装命令。"
     if [ "$OS" = linux ] && ! has_systemd && ! has_openrc; then
       err "原生安装需要 systemd 或 OpenRC，未修改现有数据。"
     fi
-    if [ -e "$DATA_DIR/fluxnet.key" ] || [ -L "$DATA_DIR/fluxnet.key" ]; then
-      [ -f "$DATA_DIR/fluxnet.key" ] && [ -s "$DATA_DIR/fluxnet.key" ] && [ ! -L "$DATA_DIR/fluxnet.key" ] || err "请先恢复已有节点身份再重新安装。"
-      log "检测到已有安装，将保留节点身份与流量记录。"
-    else
-      for file in quota.json pending_receipts.json endpoint.key endpoint.meta.json; do
-        if [ -e "$DATA_DIR/$file" ] || [ -L "$DATA_DIR/$file" ]; then err "节点身份缺失，请先恢复 fluxnet.key 文件。"; fi
-      done
+    FRESH_INSTALL=true
+    if [ -e "$DATA_DIR" ] || [ -e "$BIN_PATH" ] || [ -e "$UNIT_PATH" ] || [ -f "$CONFIG_DIR/agent.env" ]; then
+      log "检测到已有安装；确认后将全新覆盖并删除旧节点身份、端口、配额和流量记录。"
     fi
     log "ByFlx Agent · 原生安装向导（$OS/$ARCH）"
     native_transaction

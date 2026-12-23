@@ -207,13 +207,51 @@ func (w NetworkWizard) choose(v4, v6 routeInfo) (NetworkSettings, error) {
 	var status StatusSnapshot
 	raw, _ := os.ReadFile(filepath.Join(w.Dir, statusFilename))
 	_ = json.Unmarshal(raw, &status)
-	if status.PortManaged {
+	if w.Mode != "install" && status.PortManaged {
 		fmt.Fprintln(w.Out, "该节点的端口由控制台托管，主站配置优先。")
 		if w.Mode == "edit" || w.Port != "" {
 			return zero, errors.New("请从控制台修改端口")
 		}
 	}
-	old, err := LoadNetwork(w.Dir)
+	if w.Mode == "install" {
+		// A normal install is deliberately a fresh install. Do not reuse an old
+		// network.json, status snapshot or managed-port marker: the installer
+		// will replace the data directory after this confirmation and the new
+		// ticket must create a new node identity.
+		existing := false
+		for _, name := range []string{"network.json", "status.json", "install.ticket", "fluxnet.key"} {
+			if _, e := os.Stat(filepath.Join(w.Dir, name)); e == nil {
+				existing = true
+				break
+			}
+		}
+		if existing {
+			if !w.Interactive {
+				return zero, errors.New("检测到已有安装，全新覆盖需要交互确认")
+			}
+			for {
+				choice, e := ask("检测到已有安装，是否覆盖安装？[Y/n]：")
+				if e != nil {
+					return zero, e
+				}
+				switch strings.ToLower(choice) {
+				case "", "y", "yes", "是":
+					// Continue with the normal fresh-install transaction below.
+					goto confirmed
+				case "n", "no", "否":
+					return zero, errors.New("已取消覆盖安装，原配置不变")
+				default:
+					fmt.Fprintln(w.Out, "请输入 Y/是 表示覆盖，或 N/否 表示取消。")
+				}
+			}
+		confirmed:
+		}
+		status = StatusSnapshot{}
+	}
+	old, err := NetworkSettings{}, os.ErrNotExist
+	if w.Mode != "install" {
+		old, err = LoadNetwork(w.Dir)
+	}
 	if errors.Is(err, os.ErrNotExist) {
 		// Older Agents did not save settings separately. Recover a previously
 		// active listener, but do not mistake a failed bind for user opt-out.
@@ -229,26 +267,12 @@ func (w NetworkWizard) choose(v4, v6 routeInfo) (NetworkSettings, error) {
 		old = zero
 	}
 	input := w.Port
-	if w.Mode == "install" && err == nil && input == "" {
-		fmt.Fprintf(w.Out, "已安装：公网 %d → 本机 %d\n", old.Advertise, old.Listen)
-		if !w.Interactive {
-			return old, nil
-		}
-		choice, e := ask("1. 保留配置覆盖安装（默认）  2. 修改端口  3. 取消\n请选择 [1]：")
-		if e != nil {
-			return zero, e
-		}
-		switch choice {
-		case "", "1":
-			return old, nil
-		case "2":
-			if status.PortManaged {
-				return zero, errors.New("请从控制台修改端口")
-			}
-			w.Mode = "edit"
-		default:
-			return zero, errors.New("已取消安装，原配置不变")
-		}
+	// Install mode intentionally ignores old network settings. The fresh
+	// install confirmation above is the only path that can replace an existing
+	// installation; edit mode remains the explicit in-place port editor.
+	if w.Mode == "install" {
+		old = zero
+		err = os.ErrNotExist
 	}
 	automatic := input == "auto" || input == "" && w.Mode == "install" && route.direct
 	if automatic {

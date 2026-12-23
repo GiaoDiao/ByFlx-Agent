@@ -3,8 +3,9 @@
 .SYNOPSIS
   ByFlx Agent — Official Hardened Windows Installer & Upgrader (byflx.com · §6.4 / §8.5)
 .DESCRIPTION
-  Run the console installation command again to replace the program, task and
-  pending ticket without resetting the node identity, quota or receipts.
+  Run the console installation command to perform a fresh native install. An
+  existing data directory is replaced after the new package is verified, so
+  the new ticket creates a new node identity.
 #>
 param(
   [string]$Server = $(if ($env:SERVER_URL) { $env:SERVER_URL } else { "wss://edge.byflx.com/ws/agent" }),
@@ -104,8 +105,8 @@ function Get-NormalizedTaskPath([string]$PathValue) {
   return $Trimmed
 }
 
-# Reuse the paths and local security policy from our task on a normal reinstall.
-# Never evaluate the task's command line or reuse its server URL/ticket.
+# Reuse only the data path from our task on a normal reinstall. Never evaluate
+# the task's command line or reuse its server URL, ticket, TLS paths or policy.
 if (-not ($Upgrade -or $Uninstall -or $Purge)) {
   $ExistingTask = Get-ScheduledTask -TaskPath '\' -TaskName $TaskName -ErrorAction SilentlyContinue
   foreach ($ExistingAction in $ExistingTask.Actions) {
@@ -117,15 +118,6 @@ if (-not ($Upgrade -or $Uninstall -or $Purge)) {
         throw '原有数据目录异常，请指定 -DataDir。'
       }
       $DataDir = $PreviousData
-    }
-    if (!$PSBoundParameters.ContainsKey('TlsCert') -and !$TlsCert -and $PreviousArgs -match '(?:^|\s)-tls-cert\s+"([^"]+)"') {
-      $TlsCert = $Matches[1]
-    }
-    if (!$PSBoundParameters.ContainsKey('TlsKey') -and !$TlsKey -and $PreviousArgs -match '(?:^|\s)-tls-key\s+"([^"]+)"') {
-      $TlsKey = $Matches[1]
-    }
-    if (!$PSBoundParameters.ContainsKey('NoRemoteUpgrade') -and $PreviousArgs -match '(?:^|\s)-allow-remote-upgrade=false(?:\s|$)') {
-      $NoRemoteUpgrade = $true
     }
   }
 }
@@ -230,19 +222,15 @@ if (-not $Upgrade) {
   }
 }
 if (-not $Upgrade) {
-  $Identity = Get-Item -LiteralPath (Join-Path $DataDir 'fluxnet.key') -Force -ErrorAction SilentlyContinue
-  if ($Identity) {
-    if ($Identity.PSIsContainer -or !$Identity.Length -or ($Identity.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-      throw '请先恢复节点身份再重新安装。'
-    }
-    Write-Info "已检测到原有安装，将保留节点身份与流量记录。"
-  } else {
-    foreach ($File in 'quota.json','pending_receipts.json','endpoint.key','endpoint.meta.json') {
-      if (Test-Path -LiteralPath (Join-Path $DataDir $File)) { throw '缺失节点身份，请先恢复 fluxnet.key 文件。' }
-    }
+  if ([string]::IsNullOrWhiteSpace($Ticket) -or $Ticket -cnotmatch '^[A-Za-z0-9]{7}\z') {
+    throw '全新覆盖安装需要新的 7 位安装票据，请从控制台复制完整安装命令。'
   }
-  if ($Ticket -cnotmatch '^([A-Za-z0-9]{7}|BF([A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]|[a-f0-9]{64}))\z' -and ($Ticket -or !$Identity)) {
-    throw '请在控制台复制新的安装命令。'
+  if (Test-Path -LiteralPath $DataDir) {
+    $ExistingData = Get-Item -LiteralPath $DataDir -Force
+    if ($ExistingData.PSIsContainer -eq $false -or ($ExistingData.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+      throw '数据目录必须是普通目录，不能是符号链接。'
+    }
+    Write-Info '检测到已有安装；确认后将全新覆盖并删除旧节点身份、端口、配额和流量记录。'
   }
 }
 
@@ -305,7 +293,9 @@ $Replacing = $false
 $Registered = $false
 $PreviousTask = $null
 $Backups = @{}
+$DataWasReset = $false
 $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("byflx-" + [System.Guid]::NewGuid().ToString("N"))
+$OldDataBackup = Join-Path $TmpDir "old-data"
 New-Item -ItemType Directory -Force -Path $TmpDir | Out-Null
 
 try {
@@ -631,6 +621,17 @@ function Join-ByteArrays([byte[]]$First, [byte[]]$Second) {
       $Backups[$Path] = $null
     }
   }
+  if (-not $Upgrade -and (Test-Path -LiteralPath $DataDir)) {
+    $ExistingData = Get-Item -LiteralPath $DataDir -Force
+    if ($ExistingData.PSIsContainer -eq $false -or ($ExistingData.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+      throw '数据目录必须是普通目录，不能是符号链接。'
+    }
+    Move-Item -LiteralPath $DataDir -Destination $OldDataBackup
+    New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
+    icacls $DataDir /inheritance:r /grant:r "*S-1-5-19:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" /Q | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw '设置全新数据目录权限失败。' }
+    $DataWasReset = $true
+  }
   Copy-Item -Force $Extracted.FullName $BinPath
   if (!$Upgrade) {
     Set-NativePorts $Proposed
@@ -755,6 +756,12 @@ function Join-ByteArrays([byte[]]$First, [byte[]]$Second) {
     foreach ($Path in $Backups.Keys) {
       if ($Backups[$Path]) { Copy-Item -LiteralPath $Backups[$Path] -Destination $Path -Force }
       else { Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue }
+    }
+    if ($DataWasReset) {
+      Remove-Item -LiteralPath $DataDir -Recurse -Force -ErrorAction SilentlyContinue
+      if (Test-Path -LiteralPath $OldDataBackup) {
+        Move-Item -LiteralPath $OldDataBackup -Destination $DataDir -Force
+      }
     }
     if ($PreviousTask) {
       Register-ScheduledTask -TaskName $TaskName -Xml $PreviousTask -Force | Out-Null
