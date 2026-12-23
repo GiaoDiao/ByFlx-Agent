@@ -90,6 +90,17 @@ type Engine struct {
 	pending map[string]*pendingTask
 }
 
+// A configured port of zero means no listener. Preserve a development
+// loopback restriction even if the first listener is opened by a later push.
+func NewEngineForPort(id *identity.Identity, q *quota.Guard, host string, port int) *Engine {
+	if port == 0 {
+		e := NewEngine(id, q, "")
+		e.bindHost = host
+		return e
+	}
+	return NewEngine(id, q, net.JoinHostPort(host, strconv.Itoa(port)))
+}
+
 func NewEngine(id *identity.Identity, q *quota.Guard, listenAddr string) *Engine {
 	bindHost, _, _ := net.SplitHostPort(listenAddr)
 	e := &Engine{
@@ -348,7 +359,15 @@ func (e *Engine) StartListener() (int, error) {
 // RebindListener hot-switches the listening port (§3.2): opens the new listener FIRST,
 // then closes the old listener so in-flight transfers complete undisturbed. Passing port=0 switches to NAT mode.
 func (e *Engine) RebindListener(newPort int) (int, error) {
+	return e.RebindAndCommit(newPort, func() error { return nil })
+}
+
+// Persist only after bind succeeds; keep the previous listener on any failure.
+func (e *Engine) RebindAndCommit(newPort int, commit func() error) (int, error) {
 	if newPort == 0 {
+		if err := commit(); err != nil {
+			return 0, err
+		}
 		e.lnMu.Lock()
 		old := e.ln
 		e.ln = nil
@@ -363,6 +382,10 @@ func (e *Engine) RebindListener(newPort int) (int, error) {
 	newAddr := net.JoinHostPort(e.bindHost, strconv.Itoa(newPort))
 	newLn, err := net.Listen("tcp", newAddr)
 	if err != nil {
+		return 0, err
+	}
+	if err := commit(); err != nil {
+		_ = newLn.Close()
 		return 0, err
 	}
 	actualPort := newLn.Addr().(*net.TCPAddr).Port

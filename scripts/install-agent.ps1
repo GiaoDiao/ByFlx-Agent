@@ -9,6 +9,8 @@
 param(
   [string]$Server = $(if ($env:SERVER_URL) { $env:SERVER_URL } else { "wss://edge.byflx.com/ws/agent" }),
   [string]$Ticket = "",
+  [string]$Port = "",
+  [switch]$NonInteractive,
   [string]$ReleaseBase = "",
   [string]$TlsCert = $(if ($env:TLS_CERT_FILE) { $env:TLS_CERT_FILE } else { "" }),
   [string]$TlsKey = $(if ($env:TLS_KEY_FILE) { $env:TLS_KEY_FILE } else { "" }),
@@ -50,19 +52,19 @@ $LegacyServiceName = "ByFlxAgent"
 $FwRuleName = "ByFlx Agent Inbound TCP"
 
 function Write-Info($msg) { Write-Host "[ByFlx] $msg" -ForegroundColor Cyan }
-function Write-Warn($msg) { Write-Host "[ByFlx WARN] $msg" -ForegroundColor Yellow }
+function Write-Warn($msg) { Write-Host "[ByFlx 提示] $msg" -ForegroundColor Yellow }
 
 # Strict parameter validation to prevent ScheduledTask argument injection and unsafe -Purge paths (AGENT-09, AGENT-10)
 function Assert-SafeParam([string]$Name, [string]$Value, [switch]$AllowSpaces) {
   if ([string]::IsNullOrEmpty($Value)) { return }
   if ($Value -match '[\x00-\x1F\x7F"`''$;|&<>]') {
-    throw "Unsafe characters rejected in -$Name."
+    throw "-$Name 包含不安全字符。"
   }
   if (-not $AllowSpaces -and $Value -match '\s') {
-    throw "Whitespace rejected in -$Name."
+    throw "-$Name 不允许空白字符。"
   }
   if ($Value -match '\.\.') {
-    throw "Path traversal ('..') rejected in -$Name."
+    throw "-$Name 不允许上级路径。"
   }
 }
 
@@ -70,7 +72,7 @@ function Assert-SafePurgePath([string]$PathToCheck, [string]$Label) {
   $full = [System.IO.Path]::GetFullPath($PathToCheck).TrimEnd('\', '/')
   $root = [System.IO.Path]::GetPathRoot($full).TrimEnd('\', '/')
   if ([string]::IsNullOrWhiteSpace($full) -or $full.Equals($root, [System.StringComparison]::OrdinalIgnoreCase)) {
-    throw "Refusing -Purge on drive root path for ${Label}: $full"
+    throw "禁止删除驱动器根目录： ${Label}: $full"
   }
   $protected = @(
     $env:SystemRoot,
@@ -84,12 +86,12 @@ function Assert-SafePurgePath([string]$PathToCheck, [string]$Label) {
   }
   foreach ($p in $protected) {
     if ($full.Equals($p, [System.StringComparison]::OrdinalIgnoreCase)) {
-      throw "Refusing -Purge on protected system directory for ${Label}: $full"
+      throw "禁止删除受保护的系统目录： ${Label}: $full"
     }
   }
   $leaf = Split-Path $full -Leaf
   if ($leaf -notmatch '(?i)(byflx|fluxnet|bytetide)') {
-    throw "Refusing -Purge on non-ByFlx directory for ${Label}: $full"
+    throw "禁止删除非 ByFlx 目录： ${Label}: $full"
   }
   return $full
 }
@@ -112,7 +114,7 @@ if (-not ($Upgrade -or $Uninstall -or $Purge)) {
     if (!$PSBoundParameters.ContainsKey('DataDir') -and !$env:DATA_DIR -and $PreviousArgs -match '(?:^|\s)-data-dir\s+"([^"]+)"') {
       $PreviousData = Get-NormalizedTaskPath $Matches[1]
       if ($PreviousData -ne $ExistingAction.WorkingDirectory -or $PreviousData -eq [IO.Path]::GetPathRoot($PreviousData)) {
-        throw 'Unexpected previous Agent data directory. Supply -DataDir explicitly.'
+        throw '原有数据目录异常，请指定 -DataDir。'
       }
       $DataDir = $PreviousData
     }
@@ -129,7 +131,7 @@ if (-not ($Upgrade -or $Uninstall -or $Purge)) {
 }
 
 Assert-SafeParam -Name "ReleaseBase" -Value $ReleaseBase
-if ($ReleaseBase -and $ReleaseBase -notmatch '^https://' -and !($Dev -and $ReleaseBase -match '^http://(localhost|127\.0\.0\.1|\[::1\])(:[0-9]+)?/')) { throw 'ReleaseBase must use HTTPS.' }
+if ($ReleaseBase -and $ReleaseBase -notmatch '^https://' -and !($Dev -and $ReleaseBase -match '^http://(localhost|127\.0\.0\.1|\[::1\])(:[0-9]+)?/')) { throw '下载地址必须使用 HTTPS。' }
 Assert-SafeParam -Name "Server" -Value $Server
 Assert-SafeParam -Name "Repo" -Value $Repo
 Assert-SafeParam -Name "Version" -Value $Version
@@ -142,19 +144,19 @@ Assert-SafeParam -Name "TlsCert" -Value $TlsCert -AllowSpaces
 Assert-SafeParam -Name "TlsKey" -Value $TlsKey -AllowSpaces
 
 if ($Repo -notmatch '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$') {
-  throw "Invalid -Repo: expected owner/repo format (got $Repo)."
+  throw "仓库格式应为 owner/repo。"
 }
 if ($Version -notmatch '^(latest|v?[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9._-]+)?)$') {
-  throw "Invalid -Version tag: $Version"
+  throw "无效版本： $Version"
 }
 if (-not [string]::IsNullOrWhiteSpace($Mirror) -and ($Mirror -notmatch '^https://')) {
-  throw "Invalid -Mirror URL: plain http:// is forbidden; must use https://."
+  throw "镜像地址必须使用 HTTPS。"
 }
 if (-not [string]::IsNullOrWhiteSpace($ReleasePubKey) -and ($ReleasePubKey -notmatch '^[0-9a-fA-F]{64}$')) {
-  throw "Invalid -ReleasePubKey: expected 64-character hex Ed25519 public key."
+  throw "发布公钥应为 64 位十六进制 Ed25519 公钥。"
 }
 if (-not [string]::IsNullOrWhiteSpace($ReleasePubKey2) -and ($ReleasePubKey2 -notmatch '^[0-9a-fA-F]{64}$')) {
-  throw "Invalid -ReleasePubKey2: expected 64-character hex Ed25519 public key."
+  throw "备用公钥应为 64 位十六进制 Ed25519 公钥。"
 }
 
 $InstallDir = [System.IO.Path]::GetFullPath($InstallDir)
@@ -201,29 +203,29 @@ if ($Uninstall -or $Purge) {
     }
     Remove-ItemProperty -Path "Registry::HKEY_USERS\S-1-5-19\Environment" -Name "INSTALL_MODE" -ErrorAction SilentlyContinue
     Remove-ItemProperty -Path "Registry::HKEY_USERS\S-1-5-19\Environment" -Name "GOMEMLIMIT" -ErrorAction SilentlyContinue
-    Write-Info "ByFlx Agent purged completely."
+    Write-Info "已删除程序、配置和节点数据。"
   } else {
-    Write-Info "ByFlx Agent uninstalled (persistent keys in $DataDir kept)."
+    Write-Info "已卸载程序，保留 $DataDir 中的节点数据。"
   }
   exit 0
 }
 
 if (-not $Upgrade -and [string]::IsNullOrWhiteSpace($Server)) {
-  throw "Missing -Server <wss://your-domain/ws/agent>."
+  throw "请指定主站地址 -Server。"
 }
 if (-not $Upgrade) {
   $ServerUri = $null
   if (-not [Uri]::TryCreate($Server, [UriKind]::Absolute, [ref]$ServerUri) -or
       [string]::IsNullOrWhiteSpace($ServerUri.Host) -or $ServerUri.UserInfo -or $ServerUri.Fragment -or
       ($ServerUri.Scheme -ne "wss" -and -not ($Dev -and $ServerUri.Scheme -eq "ws" -and $ServerUri.IsLoopback))) {
-    throw "Invalid -Server URL: use wss://, or explicitly set -Dev for loopback ws://."
+    throw "主站地址应使用 wss://，本机开发可指定 -Dev。"
   }
 } else {
   $ExistingTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
   foreach ($ExistingAction in $ExistingTask.Actions) {
     if ($ExistingAction.Arguments -match '(?:^|\s)-server\s+"?ws://' -and
         $ExistingAction.Arguments -notmatch '(?:^|\s)-dev(?:=true)?(?:\s|$)') {
-      throw "The existing task uses ws:// without -dev. Reinstall with -Dev for loopback development, or supply a wss:// URL."
+      throw "原计划任务使用明文地址，请使用 wss:// 或指定 -Dev 进行本机开发。"
     }
   }
 }
@@ -231,16 +233,16 @@ if (-not $Upgrade) {
   $Identity = Get-Item -LiteralPath (Join-Path $DataDir 'fluxnet.key') -Force -ErrorAction SilentlyContinue
   if ($Identity) {
     if ($Identity.PSIsContainer -or !$Identity.Length -or ($Identity.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-      throw 'Restore the existing node identity before reinstalling.'
+      throw '请先恢复节点身份再重新安装。'
     }
-    Write-Info "Reinstalling in place; keeping the node identity and usage data in $DataDir."
+    Write-Info "已检测到原有安装，将保留节点身份与流量记录。"
   } else {
     foreach ($File in 'quota.json','pending_receipts.json','endpoint.key','endpoint.meta.json') {
-      if (Test-Path -LiteralPath (Join-Path $DataDir $File)) { throw 'Missing node identity. Restore fluxnet.key before reinstalling.' }
+      if (Test-Path -LiteralPath (Join-Path $DataDir $File)) { throw '缺失节点身份，请先恢复 fluxnet.key 文件。' }
     }
   }
   if ($Ticket -cnotmatch '^([A-Za-z0-9]{7}|BF([A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]|[a-f0-9]{64}))\z' -and ($Ticket -or !$Identity)) {
-    throw 'Copy a fresh installation command from the console.'
+    throw '请在控制台复制新的安装命令。'
   }
 }
 
@@ -250,7 +252,7 @@ New-Item -ItemType Directory -Force -Path $InstallDir, $DataDir | Out-Null
 # Locale-independent well-known SIDs: *S-1-5-19 = LocalService, *S-1-5-32-544 = Administrators, *S-1-5-18 = SYSTEM
 icacls $DataDir /inheritance:r /grant:r "*S-1-5-19:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" /Q | Out-Null
 if ($LASTEXITCODE -ne 0) {
-  throw "Failed to harden ACL on $DataDir via icacls."
+  throw "设置数据目录权限失败。"
 }
 
 $BaseUrl = if ($ReleaseBase) {
@@ -269,9 +271,40 @@ $HostArch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } els
 $Platform = switch ($HostArch) {
   'AMD64' { 'windows-amd64' }
   'ARM64' { 'windows-arm64' }
-  default { throw "Unsupported Windows architecture: $HostArch. Use a 64-bit Windows host." }
+  default { throw "不支持的系统架构：$HostArch。请使用 64 位 Windows。" }
 }
 $Asset = "byflx-agent-$Platform.zip"
+function Get-NativePorts([string]$Binary, [string]$Mode) {
+  $wizardArgs = @('-network-setup', $Mode, '-server', $Server, '-data-dir', $DataDir)
+  if ($Dev) { $wizardArgs += '-dev' }
+  if ($Port -and $Mode -eq 'install') { $wizardArgs += "-port=$Port" }
+  if ($env:SSH_CONNECTION -match '\s(\d{1,5})$') { $wizardArgs += "-ssh-port=$($Matches[1])" }
+  if (!$NonInteractive -and [Environment]::UserInteractive -and ![Console]::IsInputRedirected) {
+    $wizardArgs += '-interactive'
+  }
+  $result = & $Binary @wizardArgs
+  if ($LASTEXITCODE -ne 0 -or !$result) { throw '端口配置未完成，未应用更改。' }
+  $settings = $result | ConvertFrom-Json
+  if ($null -eq $settings.listen_port -or $null -eq $settings.advertise_port) { throw '端口配置无效。' }
+  return $result
+}
+
+function Set-NativePorts([string]$Config) {
+  $pending = Join-Path $DataDir ('.network-' + [Guid]::NewGuid().ToString('N'))
+  try {
+    [IO.File]::WriteAllText($pending, $Config, [Text.UTF8Encoding]::new($false))
+    Move-Item -LiteralPath $pending -Destination $NetworkFile -Force
+  } finally {
+    Remove-Item -LiteralPath $pending -ErrorAction SilentlyContinue
+  }
+}
+
+$NetworkFile = Join-Path $DataDir 'network.json'
+$Started = $false
+$Replacing = $false
+$Registered = $false
+$PreviousTask = $null
+$Backups = @{}
 $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("byflx-" + [System.Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $TmpDir | Out-Null
 
@@ -281,14 +314,14 @@ try {
   $ManifestPath = Join-Path $TmpDir "manifest.json"
   $SigPath = Join-Path $TmpDir "manifest.json.sig"
 
-  Write-Info "Downloading $Asset from $Repo ($Version)..."
+  Write-Info "正在下载 $Asset（$Repo · $Version）…"
   function Get-InstallFile([string]$Name, [string]$Destination) {
     for ($attempt=1; $attempt -le 3; $attempt++) {
       try {
         Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/$Name" -OutFile $Destination -TimeoutSec 45
         return
       } catch {
-        if ($attempt -eq 3) { throw }
+        if ($attempt -eq 3) { throw "下载 $Name 失败，请检查网络和发布版本。" }
         Start-Sleep -Seconds $attempt
       }
     }
@@ -464,7 +497,7 @@ function Join-ByteArrays([byte[]]$First, [byte[]]$Second) {
   $ExpectedHash = ""
   if (-not [string]::IsNullOrWhiteSpace($ReleasePubKey) -or -not [string]::IsNullOrWhiteSpace($ReleasePubKey2)) {
     if (-not (Test-Path $ManifestPath) -or -not (Test-Path $SigPath)) {
-      throw "manifest.json or manifest.json.sig missing; refusing unverified installation when -ReleasePubKey is set."
+      throw "缺少签名清单或签名，已停止安装。"
     }
     $sigRawBytes = [System.IO.File]::ReadAllBytes($SigPath)
     $sigBytes = $null
@@ -479,7 +512,7 @@ function Join-ByteArrays([byte[]]$First, [byte[]]$Second) {
       }
     }
     if ($null -eq $sigBytes -or $sigBytes.Length -ne 64) {
-      throw "Invalid manifest.json.sig length (expected 64-byte Ed25519 signature)."
+      throw "签名长度无效，应为 64 字节。"
     }
 
     $manifestBytes = [System.IO.File]::ReadAllBytes($ManifestPath)
@@ -512,7 +545,7 @@ function Join-ByteArrays([byte[]]$First, [byte[]]$Second) {
     if (-not $sigVerified -and -not $nativeVerifierAvailable) {
       $opensslCmd = Get-Command openssl -ErrorAction SilentlyContinue
       if (-not $opensslCmd) {
-        throw "Native .NET Ed25519 verification unavailable and openssl not found in PATH; refusing unverified installation."
+        throw "无法使用 .NET 或 OpenSSL 验证签名，已停止安装。"
       }
       $sigBinPath = Join-Path $TmpDir "manifest.sig.bin"
       [System.IO.File]::WriteAllBytes($sigBinPath, $sigBytes)
@@ -537,148 +570,200 @@ function Join-ByteArrays([byte[]]$First, [byte[]]$Second) {
     }
 
     if (-not $sigVerified) {
-      throw "Offline Ed25519 signature verification FAILED for manifest.json.sig!"
+      throw "Ed25519 签名验证失败，已停止安装。"
     }
-    Write-Info "Offline Ed25519 manifest.json.sig verified."
+    Write-Info "Ed25519 签名验证通过。"
     $manifestObj = Get-Content -Path $ManifestPath -Raw | ConvertFrom-Json
     if ($null -eq $manifestObj.assets -or $null -eq $manifestObj.assets.$Platform -or ($manifestObj.assets.$Platform.sha256 -notmatch '^[0-9a-fA-F]{64}$')) {
-      throw "Signed manifest.json does not contain a valid SHA-256 entry for $Platform."
+      throw "签名清单中缺少 $Platform 校验值。"
     }
     $ExpectedHash = $manifestObj.assets.$Platform.sha256.ToLowerInvariant()
   } else {
     $ExpectedLine = Get-Content $SumsPath | Where-Object { $_ -match "\s+\*?$([regex]::Escape($Asset))$" } | Select-Object -First 1
-    if (-not $ExpectedLine) { throw "Checksum entry for $Asset not found in SHA256SUMS." }
+    if (-not $ExpectedLine) { throw "找不到 $Asset 的校验记录。" }
     $ExpectedHash = ($ExpectedLine -split "\s+")[0].ToLowerInvariant()
     if (Test-Path $ManifestPath) {
       try {
         $manifestObj = Get-Content -Path $ManifestPath -Raw | ConvertFrom-Json
         $mHash = $manifestObj.assets.$Platform.sha256.ToLowerInvariant()
         if ($mHash -and $mHash -ne $ExpectedHash) {
-          throw "SHA-256 mismatch between SHA256SUMS and manifest.json!"
+          throw "SHA-256 不一致，校验清单与签名清单不匹配。"
         }
       } catch {
-        if ($_.Exception.Message -like "*SHA-256 mismatch*") { throw }
+        if ($_.Exception.Message -like "*SHA-256 不一致*") { throw }
       }
     }
   }
 
   $ActualHash = (Get-FileHash -Algorithm SHA256 -Path $ZipPath).Hash.ToLowerInvariant()
   if ($ActualHash -ne $ExpectedHash) {
-    throw "SHA-256 mismatch! expected=$ExpectedHash actual=$ActualHash"
+    throw "SHA-256 不一致，已停止安装。"
   }
-  Write-Info "SHA-256 verified: $($ActualHash.Substring(0,16))..."
+  Write-Info "SHA-256 校验通过： $($ActualHash.Substring(0,16))..."
 
   Expand-Archive -Path $ZipPath -DestinationPath $TmpDir -Force
   $tmpFullPrefix = ([System.IO.Path]::GetFullPath($TmpDir).TrimEnd('\', '/') + '\')
   $Extracted = Get-ChildItem -Path $TmpDir -Recurse -File -Include "byflx-agent*.exe","bytetide-agent*.exe" | Where-Object {
     [System.IO.Path]::GetFullPath($_.FullName).StartsWith($tmpFullPrefix, [System.StringComparison]::OrdinalIgnoreCase)
   } | Select-Object -First 1
-  if (-not $Extracted) { throw "byflx-agent.exe not found inside archive." }
+  if (-not $Extracted) { throw "安装包中找不到 Agent 程序。" }
 
   & $Extracted.FullName -version | Out-Null
-  if ($LASTEXITCODE -ne 0) { throw "Downloaded binary failed -version self-check." }
+  if ($LASTEXITCODE -ne 0) { throw "程序自检失败。" }
 
+  if (!$Upgrade) { $Proposed = Get-NativePorts $Extracted.FullName 'install' }
   $WasTaskRunning = $false
   $ExistingTaskBeforeUpgrade = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
   if ($ExistingTaskBeforeUpgrade -and $ExistingTaskBeforeUpgrade.State -eq "Running") {
     $WasTaskRunning = $true
   }
+  if ($ExistingTaskBeforeUpgrade) { $PreviousTask = Export-ScheduledTask -TaskName $TaskName }
   Stop-ByFlxAgent
-  try {
-    Copy-Item -Force $Extracted.FullName $BinPath
-    if (!$Upgrade -and $Ticket) {
-      # Use the verified, staged executable rather than an existing service-writable binary.
+  $Replacing = $true
+  # Stage the previous binaries and pending configuration only, never reset node data.
+  foreach ($Path in @($BinPath, $NetworkFile, (Join-Path $DataDir 'install.ticket'))) {
+    if (Test-Path -LiteralPath $Path -PathType Leaf) {
+      if ((Get-Item -LiteralPath $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw '不能替换链接文件。' }
+      $Backup = Join-Path $TmpDir ([guid]::NewGuid().ToString('N'))
+      Copy-Item -LiteralPath $Path -Destination $Backup
+      $Backups[$Path] = $Backup
+    } else {
+      $Backups[$Path] = $null
+    }
+  }
+  Copy-Item -Force $Extracted.FullName $BinPath
+  if (!$Upgrade) {
+    Set-NativePorts $Proposed
+    if ($Ticket) {
       $Ticket | & $Extracted.FullName -data-dir $DataDir -prepare-ticket
-      if ($LASTEXITCODE -ne 0) { throw "Failed to prepare the replacement installation ticket." }
+      if ($LASTEXITCODE -ne 0) { throw "写入安装票据失败。" }
     }
-  } catch {
-    if ($WasTaskRunning -and (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue)) {
+  }
+  Write-Info "程序已安装：$BinPath"
+
+  if ($Upgrade) {
+    if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
       Start-ScheduledTask -TaskName $TaskName
+      Write-Info "已重启计划任务 $TaskName。"
+    } else {
+      Write-Warn "未找到计划任务，请去掉 -Upgrade 后重新安装。"
     }
-    throw
+    exit 0
   }
-  Write-Info "Installed binary -> $BinPath"
-} finally {
-  Remove-Item -Recurse -Force $TmpDir -ErrorAction SilentlyContinue
-}
 
-if ($Upgrade) {
-  if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
-    Start-ScheduledTask -TaskName $TaskName
-    Write-Info "Restarted scheduled task $TaskName."
+  $AllowRemote = if ($NoRemoteUpgrade) { "false" } else { "true" }
+  $StatusFile = Join-Path $DataDir 'status.json'
+  Remove-Item -LiteralPath $StatusFile -Force -ErrorAction SilentlyContinue
+
+  # Remove any legacy Windows SCM service that could fail with Error 1053
+  if (Get-Service -Name $LegacyServiceName -ErrorAction SilentlyContinue) {
+    Stop-Service -Name $LegacyServiceName -Force -ErrorAction SilentlyContinue
+    sc.exe delete $LegacyServiceName | Out-Null
+  }
+
+  # Lock down InstallDir ACL (read-only for LocalService if -NoRemoteUpgrade)
+  if ($NoRemoteUpgrade) {
+    icacls $InstallDir /inheritance:r /grant:r "*S-1-5-19:(OI)(CI)RX" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" /Q | Out-Null
   } else {
-    Write-Warn "Scheduled task $TaskName not registered; re-run without -Upgrade to register startup task."
+    icacls $InstallDir /inheritance:r /grant:r "*S-1-5-19:(OI)(CI)M" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" /Q | Out-Null
   }
-  exit 0
-}
+  if ($LASTEXITCODE -ne 0) {
+    throw "设置安装目录权限失败。"
+  }
 
-$AllowRemote = if ($NoRemoteUpgrade) { "false" } else { "true" }
-$StatusFile = Join-Path $DataDir 'status.json'
-Remove-Item -LiteralPath $StatusFile -Force -ErrorAction SilentlyContinue
+  # Scope INSTALL_MODE=script and GOMEMLIMIT=140MiB to the LocalService (S-1-5-19) environment hive
+  if (Test-Path "Registry::HKEY_USERS\S-1-5-19\Environment") {
+    Set-ItemProperty -Path "Registry::HKEY_USERS\S-1-5-19\Environment" -Name "INSTALL_MODE" -Value "script" -Type String
+    Set-ItemProperty -Path "Registry::HKEY_USERS\S-1-5-19\Environment" -Name "GOMEMLIMIT" -Value "140MiB" -Type String
+  }
 
-# Remove any legacy Windows SCM service that could fail with Error 1053
-if (Get-Service -Name $LegacyServiceName -ErrorAction SilentlyContinue) {
-  Stop-Service -Name $LegacyServiceName -Force -ErrorAction SilentlyContinue
-  sc.exe delete $LegacyServiceName | Out-Null
-}
+  $ArgParts = @(
+    "-managed",
+    "-server `"$Server`"",
+    "-data-dir $(ConvertTo-QuotedTaskPath $DataDir)",
+    "-github-repo `"$Repo`"",
+    "-allow-remote-upgrade=$AllowRemote"
+  )
+  if (-not [string]::IsNullOrWhiteSpace($TlsCert)) {
+    $ArgParts += "-tls-cert $(ConvertTo-QuotedTaskPath $TlsCert)"
+  }
+  if (-not [string]::IsNullOrWhiteSpace($TlsKey)) {
+    $ArgParts += "-tls-key $(ConvertTo-QuotedTaskPath $TlsKey)"
+  }
+  $ArgList = $ArgParts -join " "
+  if ($Dev) { $ArgList += " -dev" }
 
-# Lock down InstallDir ACL (read-only for LocalService if -NoRemoteUpgrade)
-if ($NoRemoteUpgrade) {
-  icacls $InstallDir /inheritance:r /grant:r "*S-1-5-19:(OI)(CI)RX" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" /Q | Out-Null
-} else {
-  icacls $InstallDir /inheritance:r /grant:r "*S-1-5-19:(OI)(CI)M" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" /Q | Out-Null
-}
-if ($LASTEXITCODE -ne 0) {
-  throw "Failed to harden ACL on $InstallDir via icacls."
-}
+  $Action = New-ScheduledTaskAction -Execute $BinPath -Argument $ArgList -WorkingDirectory $DataDir
+  $Trigger = New-ScheduledTaskTrigger -AtStartup
+  # Use locale-independent well-known SID S-1-5-19 (NT AUTHORITY\LOCAL SERVICE) so Chinese/localized Windows works identically
+  $Principal = New-ScheduledTaskPrincipal -UserId "S-1-5-19" -LogonType ServiceAccount -RunLevel Limited
+  $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
 
-# Scope INSTALL_MODE=script and GOMEMLIMIT=140MiB to the LocalService (S-1-5-19) environment hive
-if (Test-Path "Registry::HKEY_USERS\S-1-5-19\Environment") {
-  Set-ItemProperty -Path "Registry::HKEY_USERS\S-1-5-19\Environment" -Name "INSTALL_MODE" -Value "script" -Type String
-  Set-ItemProperty -Path "Registry::HKEY_USERS\S-1-5-19\Environment" -Name "GOMEMLIMIT" -Value "140MiB" -Type String
-}
-
-$ArgParts = @(
-  "-managed",
-  "-server `"$Server`"",
-  "-data-dir $(ConvertTo-QuotedTaskPath $DataDir)",
-  "-github-repo `"$Repo`"",
-  "-allow-remote-upgrade=$AllowRemote"
-)
-if (-not [string]::IsNullOrWhiteSpace($TlsCert)) {
-  $ArgParts += "-tls-cert $(ConvertTo-QuotedTaskPath $TlsCert)"
-}
-if (-not [string]::IsNullOrWhiteSpace($TlsKey)) {
-  $ArgParts += "-tls-key $(ConvertTo-QuotedTaskPath $TlsKey)"
-}
-$ArgList = $ArgParts -join " "
-if ($Dev) { $ArgList += " -dev" }
-
-$Action = New-ScheduledTaskAction -Execute $BinPath -Argument $ArgList -WorkingDirectory $DataDir
-$Trigger = New-ScheduledTaskTrigger -AtStartup
-# Use locale-independent well-known SID S-1-5-19 (NT AUTHORITY\LOCAL SERVICE) so Chinese/localized Windows works identically
-$Principal = New-ScheduledTaskPrincipal -UserId "S-1-5-19" -LogonType ServiceAccount -RunLevel Limited
-$Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
-
-Register-ScheduledTask -TaskName $TaskName -Description "ByFlx Global Traffic Exchange Agent" -Action $Action -Trigger $Trigger -Principal $Principal -Settings $Settings -Force | Out-Null
-Start-ScheduledTask -TaskName $TaskName
-Start-Sleep -Seconds 1
-$TaskState = (Get-ScheduledTask -TaskName $TaskName).State
-if ($TaskState -ne "Running") {
-  throw "ByFlx Agent scheduled task failed to enter Running state (current state: $TaskState)."
-}
-Write-Info "ByFlx Agent scheduled task registered and running under NT AUTHORITY\LocalService."
-for ($i=0; $i -lt 30; $i++) {
-  if (Test-Path -LiteralPath $StatusFile) {
+  Register-ScheduledTask -TaskName $TaskName -Description "ByFlx Global Traffic Exchange Agent" -Action $Action -Trigger $Trigger -Principal $Principal -Settings $Settings -Force | Out-Null
+  $Registered = $true
+  Start-ScheduledTask -TaskName $TaskName
+  Start-Sleep -Seconds 1
+  $TaskState = (Get-ScheduledTask -TaskName $TaskName).State
+  if ($TaskState -ne "Running") {
+    throw "计划任务启动失败，当前状态：$TaskState。"
+  }
+  $Started = $true
+  Write-Info "服务已启动，正在连接主站并验证入站能力…"
+  $Retried = $false
+  for ($i=0; $i -lt 30; $i++) {
     $state = $null
-    try {
-      $state = Get-Content -LiteralPath $StatusFile -Raw | ConvertFrom-Json
-      if ($state.online) { Write-Info "Connected ($($state.reachability))."; return }
-    } catch { Write-Verbose 'Waiting for status refresh.' }
-    if ($state -and $state.state -eq 'rejected') {
-      throw "Agent access rejected ($($state.rejection_code)). Check account access and copy a new installation command."
+    if (Test-Path -LiteralPath $StatusFile) {
+      try { $state = Get-Content -LiteralPath $StatusFile -Encoding UTF8 -Raw | ConvertFrom-Json }
+      catch { Write-Verbose '等待状态更新。' }
+      if ($state -and $state.state -eq 'rejected') {
+        throw "主站拒绝接入（$($state.rejection_code)）。请检查账号状态、票据是否过期或已使用，再复制新命令。"
+      }
+      if ($state.online) {
+        Write-Info "主站连接成功。公网端口：$($state.advertise_port)  本机端口：$($state.listen_port)"
+        if ($state.port_managed) { Write-Info '端口由控制台托管，请在控制台修改。' }
+        if ($state.reachability -eq 'public') { Write-Info '公网入站验证通过。'; return }
+        if ($state.port_error -eq 'PORT_NOT_ALLOWED') { Write-Warn '平台不允许此端口，请修改端口。'; return }
+        $selected = $Proposed | ConvertFrom-Json
+        if (!$state.listen_port) {
+          if ($selected.listen_port) { Write-Warn '端口监听失败，请检查端口占用。' }
+          Write-Info '当前仅出站。'
+          return
+        }
+        Write-Warn '入站验证未通过，当前仅出站。请检查 TCP 映射、安全组和防火墙。'
+        if (!$Retried -and !$NonInteractive -and !$state.port_managed -and $selected.prefer_family -eq 6 -and
+            [Environment]::UserInteractive -and ![Console]::IsInputRedirected -and
+            (Read-Host '是否改用 IPv4 NAT 映射端口？[y/N]') -eq 'y') {
+          $Retried = $true
+          $Proposed = Get-NativePorts $Extracted.FullName 'edit'
+          Set-NativePorts $Proposed
+          Stop-ByFlxAgent
+          Remove-Item -LiteralPath $StatusFile -Force -ErrorAction SilentlyContinue
+          Start-ScheduledTask -TaskName $TaskName
+          $i = -1
+          continue
+        }
+        return
+      }
+    }
+    Start-Sleep -Seconds 1
+  }
+  Write-Warn '服务已安装，尚未确认连接。请查看控制台或 Agent 日志。'
+} catch {
+  if ($Replacing -and !$Started) {
+    Write-Warn '未能启动新版本，正在恢复原有程序和任务。'
+    Stop-ByFlxAgent
+    foreach ($Path in $Backups.Keys) {
+      if ($Backups[$Path]) { Copy-Item -LiteralPath $Backups[$Path] -Destination $Path -Force }
+      else { Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue }
+    }
+    if ($PreviousTask) {
+      Register-ScheduledTask -TaskName $TaskName -Xml $PreviousTask -Force | Out-Null
+      if ($WasTaskRunning) { Start-ScheduledTask -TaskName $TaskName }
+    } elseif ($Registered) {
+      Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
     }
   }
-  Start-Sleep -Seconds 1
+  throw
+} finally {
+  Remove-Item -LiteralPath $TmpDir -Recurse -Force -ErrorAction SilentlyContinue
 }
-Write-Warn 'Installed; connection not confirmed. Check the console or Agent logs.'

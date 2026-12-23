@@ -4,7 +4,7 @@ if [ -z "${BASH_VERSION:-}" ] || [ "${BYFLX_BOOTSTRAP_SH:-}" = 1 ]; then
     if [ -f /etc/alpine-release ] && command -v apk >/dev/null 2>&1 && [ "$(id -u)" = 0 ]; then
       apk add --no-cache bash ca-certificates openssl || exit 1
     else
-      echo 'Bash is required to install ByFlx.' >&2
+      echo '安装 ByFlx 需要 Bash。' >&2
       exit 1
     fi
   fi
@@ -18,6 +18,8 @@ set -euo pipefail
 #
 # Copy a fresh installation command from the user console.
 TICKET=""
+PORT_SPEC=""
+NON_INTERACTIVE=false
 RELEASE_BASE=""
 DEFAULT_REPO="__BYFLX_GITHUB_REPO__"
 if [ "${DEFAULT_REPO}" = "__BYFLX_GITHUB_""REPO__" ] || [ -z "${DEFAULT_REPO}" ]; then
@@ -67,38 +69,31 @@ SET_SERVER=0
 SET_TLS_CERT=0
 SET_TLS_KEY=0
 log()  { printf "\033[1;36m[ByFlx]\033[0m %s\n" "$*"; }
-warn() { printf "\033[1;33m[ByFlx WARN]\033[0m %s\n" "$*" >&2; }
-err()  { printf "\033[1;31m[ByFlx ERROR]\033[0m %s\n" "$*" >&2; exit 1; }
+warn() { printf "\033[1;33m[ByFlx 提示]\033[0m %s\n" "$*" >&2; }
+err()  { printf "\033[1;31m[ByFlx 错误]\033[0m %s\n" "$*" >&2; exit 1; }
 
 usage() {
   cat <<'EOF'
-ByFlx Agent: copy a fresh installation command from the console.
-Auto-detects systemd, OpenRC, launchd or Docker Compose.
-Run again to replace the program, service configuration and ticket in place.
-The node identity, quota and pending receipts stay in the existing data directory.
-Manage bandwidth, quotas and task limits in the console.
-
-Options:
-  --server <wss://...>         Coordinator WSS URL (default: wss://edge.byflx.com/ws/agent)
-  --dev                       Allow loopback ws:// for local development
-  --ticket <ticket>            7-character installation code from the console
-  --release-base <https-url>   Base URL for the selected build
-  --tls-cert <path>            Optional custom TLS certificate PEM (BYOC mode)
-  --tls-key <path>             Optional custom TLS private key PEM (BYOC mode)
-  --repo <owner/repo>          GitHub repository hosting releases
-  --version <vX.Y.Z|latest>    Release tag to install (default: latest)
-  --mirror <https://...>       Optional HTTPS GitHub download mirror prefix
-  --release-pubkey <64-hex>    Optional offline Ed25519 release signing public key hex for manifest.json.sig verification
-  --data-dir <path>            Persistent data directory (new installs: /opt/byflx/data)
-  --no-remote-upgrade          Disable remote upgrade_push commands from Coordinator (keeps /opt/byflx/bin root-owned read-only)
-  --docker                     Install or refresh a Docker Compose deployment
-  --docker-image <ref>         Image to use if Docker is selected
-  --upgrade                    Upgrade binary in-place without overwriting existing config/keys
-  --uninstall                  Stop service and remove the program, keeping config and data
-  --purge                      Uninstall and permanently delete ALL keys, config, and data
-  -h, --help                   Show this help
-
-After installation: cd /opt/byflx && ./agent help
+ByFlx Agent · 请从控制台复制新的安装命令。原生重装保留身份、流量和待结算记录。
+  --ticket <票据>             区分大小写的 7 位安装码
+  --port <端口>               公网端口[:本机端口]；0 仅出站；auto 使用平台默认
+  --non-interactive           禁止交互，网络不明确时请同时指定 --port
+  --server <wss://...>        主站地址
+  --dev                       仅限本机开发
+  --release-base <https>      指定下载目录
+  --tls-cert / --tls-key      自定义 TLS 证书和私钥文件
+  --repo <owner/repo>         GitHub 仓库
+  --version <版本>            指定版本，默认 latest
+  --mirror <https>            GitHub 下载镜像
+  --release-pubkey <64-hex>   发布签名验证公钥
+  --data-dir <绝对路径>       持久化数据目录
+  --no-remote-upgrade         禁用远程升级
+  --docker / --docker-image   使用 Docker Compose / 指定镜像
+  --upgrade                   升级程序，保留配置
+  --uninstall                 卸载程序，保留数据
+  --purge                     完全删除程序、配置和数据
+  -h, --help                  显示帮助
+安装后：cd /opt/byflx && ./agent
 EOF
 }
 
@@ -112,7 +107,7 @@ parse_opt_val() {
     OPT_VAL="$eq_val"
     OPT_SHIFT=1
   else
-    [ "$#" -ge 2 ] || err "Missing value for argument: ${flag_name}"
+    [ "$#" -ge 2 ] || err "缺少参数值： ${flag_name}"
     OPT_VAL="$2"
     OPT_SHIFT=2
   fi
@@ -121,7 +116,7 @@ parse_opt_val() {
 reject_flag_val() {
   local flag_name="$1" has_eq="$2"
   if [ "$has_eq" = "true" ]; then
-    err "Flag ${flag_name} does not accept a value."
+    err "参数 ${flag_name} 不接受附加值。"
   fi
 }
 
@@ -141,6 +136,13 @@ while [ "$#" -gt 0 ]; do
     --server)
       parse_opt_val "$opt_name" "$has_eq" "$eq_val" "$@"
       SERVER_URL="$OPT_VAL"; SET_SERVER=1; CONFIG_FLAGS_PASSED=1; shift "$OPT_SHIFT" ;;
+    --port)
+      parse_opt_val "$opt_name" "$has_eq" "$eq_val" "$@"
+      [ -n "$OPT_VAL" ] || err "--port 需要一个值。"
+      PORT_SPEC="$OPT_VAL"; shift "$OPT_SHIFT" ;;
+    --non-interactive)
+      reject_flag_val "$opt_name" "$has_eq"
+      NON_INTERACTIVE=true; shift ;;
     --ticket|--release-base)
       parse_opt_val "$opt_name" "$has_eq" "$eq_val" "$@"
       if [ "$opt_name" = --ticket ]; then TICKET="$OPT_VAL"; else RELEASE_BASE="$OPT_VAL"; fi
@@ -188,7 +190,7 @@ while [ "$#" -gt 0 ]; do
       reject_flag_val "$opt_name" "$has_eq"
       ACTION="purge"; shift ;;
     -h|--help) usage; exit 0 ;;
-    *) err "Unknown argument: $raw_arg (use --help)" ;;
+    *) err "未知参数，请使用 --help。" ;;
   esac
 done
 
@@ -197,14 +199,14 @@ reject_unsafe_chars() {
   local label="$1" val="$2"
   # Explicitly reject newline / CR first (grep operates line-by-line and misses literal newlines)
   case "$val" in
-    *$'\n'*|*$'\r'*) err "Unsafe newline/CR rejected in ${label}." ;;
+    *$'\n'*|*$'\r'*) err "${label} 不允许换行。" ;;
   esac
   # Reject control chars, whitespace, shell metacharacters, and path traversal
   if printf '%s' "$val" | LC_ALL=C grep -q $'[\001-\037\177[:space:]"`$;&|<>\\]'; then
-    err "Unsafe characters rejected in ${label}."
+    err "${label} 包含不安全字符。"
   fi
   case "$val" in
-    *".."*) err "Path traversal ('..') rejected in ${label}." ;;
+    *".."*) err "${label} 不允许包含上级路径。" ;;
   esac
 }
 
@@ -220,7 +222,7 @@ validate_server_url() {
       return 0
     fi
   fi
-  err "Invalid --server URL: use wss://, or explicitly set --dev for loopback ws://."
+  err "主站地址应使用 wss://，本机开发可指定 --dev。"
 }
 
 validate_mirror_url() {
@@ -229,21 +231,21 @@ validate_mirror_url() {
   reject_unsafe_chars "--mirror" "$m"
   case "$m" in
     https://*) ;;
-    *) err "Invalid --mirror URL: plain http:// is forbidden; must use https://." ;;
+    *) err "下载镜像必须使用 HTTPS。" ;;
   esac
 }
 
 validate_repo() {
   reject_unsafe_chars "--repo" "$1"
   if ! printf '%s' "$1" | grep -Eq '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$'; then
-    err "Invalid --repo: expected owner/repo format (got $1)."
+    err "仓库格式应为 owner/repo。"
   fi
 }
 
 validate_version() {
   reject_unsafe_chars "--version" "$1"
   if ! printf '%s' "$1" | grep -Eq '^(latest|v?[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9._-]+)?)$'; then
-    err "Invalid --version tag: $1"
+    err "无效版本： $1"
   fi
 }
 
@@ -252,7 +254,7 @@ validate_safe_dir() {
   reject_unsafe_chars "$label" "$p"
   case "$p" in
     /*) ;;
-    *) err "${label} must be an absolute path (got $p)." ;;
+    *) err "${label} 必须是绝对路径。" ;;
   esac
   # Normalize trailing slashes (except root "/")
   while [ "${#p}" -gt 1 ] && [ "${p%/}" != "$p" ]; do
@@ -260,7 +262,7 @@ validate_safe_dir() {
   done
   case "$p" in
     /|/bin|/boot|/dev|/etc|/home|/lib|/lib32|/lib64|/libx32|/media|/mnt|/opt|/proc|/root|/run|/sbin|/srv|/sys|/tmp|/usr|/var|/var/lib|/var/log|/var/run)
-      err "Refusing protected system directory for ${label}: ${p}"
+      err "不允许使用受保护目录： ${label}: ${p}"
       ;;
   esac
   printf '%s' "$p"
@@ -272,7 +274,7 @@ validate_optional_file_path() {
   reject_unsafe_chars "$label" "$p"
   case "$p" in
     /*) ;;
-    *) err "${label} must be an absolute path (got $p)." ;;
+    *) err "${label} 必须是绝对路径。" ;;
   esac
 }
 
@@ -281,7 +283,7 @@ validate_release_pubkey() {
   [ -z "$pk" ] && return 0
   reject_unsafe_chars "--release-pubkey" "$pk"
   if ! printf '%s' "$pk" | grep -Eq '^[0-9a-fA-F]{64}$'; then
-    err "Invalid --release-pubkey: expected 64-character hex Ed25519 public key."
+    err "发布公钥应为 64 位十六进制 Ed25519 公钥。"
   fi
 }
 
@@ -299,14 +301,14 @@ if [ "$DEV_MODE" != true ] || [[ ! "$RELEASE_BASE" =~ ^http://(127\.0\.0\.1|loca
   validate_mirror_url "$RELEASE_BASE"
 fi
 if [ -n "$TICKET" ] && ! valid_ticket "$TICKET"; then
-  err "Invalid ticket. Copy the installation command from the console."
+  err "票据无效，请从控制台重新复制安装命令。"
 fi
 validate_optional_file_path "--tls-cert" "$TLS_CERT_FILE"
 validate_optional_file_path "--tls-key" "$TLS_KEY_FILE"
 
 require_root() {
   if [ "$(id -u)" -ne 0 ]; then
-    err "Please run as root (e.g. run 'sudo bash install-agent.sh ...' or sign in as root)."
+    err "请使用 root 权限执行安装命令。"
   fi
 }
 
@@ -318,7 +320,7 @@ detect_platform() {
   case "$raw_os" in
     linux) OS="linux" ;;
     darwin) OS="darwin" ;;
-    *) err "Unsupported OS: $raw_os" ;;
+    *) err "暂不支持的系统： $raw_os" ;;
   esac
 
   case "$raw_arch" in
@@ -327,12 +329,12 @@ detect_platform() {
     armv7l|armv7) ARCH="armv7" ;;
     i386|i486|i586|i686) ARCH="386" ;;
     riscv64) ARCH="riscv64" ;;
-    *) err "Unsupported architecture: $raw_arch. See the release platform table or use --docker on a supported Docker host." ;;
+    *) err "暂不支持的架构：$raw_arch。" ;;
   esac
   if [ "$ARCH" = arm64 ] && [ "$(getconf LONG_BIT 2>/dev/null || true)" = 32 ]; then ARCH=armv7; fi
   if [ "$ARCH" = amd64 ] && [ "$(getconf LONG_BIT 2>/dev/null || true)" = 32 ]; then ARCH=386; fi
   if [ "$OS" = "darwin" ] && [[ "$ARCH" != "amd64" && "$ARCH" != "arm64" ]]; then
-    err "Unsupported macOS architecture: $raw_arch."
+    err "不支持的 macOS 架构： $raw_arch."
   fi
 }
 
@@ -351,9 +353,9 @@ ensure_service_user() {
     elif command -v adduser >/dev/null 2>&1; then
       adduser --system --no-create-home --group --shell "$nologin" "$SERVICE_USER"
     else
-      err "Neither useradd nor adduser found to create non-root user ${SERVICE_USER}."
+      err "缺少 useradd 或 adduser，无法创建服务用户。"
     fi
-    log "Created dedicated non-root system user: ${SERVICE_USER}"
+    log "已创建独立服务用户： ${SERVICE_USER}"
   fi
 }
 
@@ -369,8 +371,8 @@ ensure_native_tools() {
     packages+=(python3)
   fi
   [ "${#packages[@]}" -gt 0 ] || return 0
-  [ "$OS" = linux ] || err "Install ${packages[*]} and retry."
-  log "Installing missing dependencies: ${packages[*]}"
+  [ "$OS" = linux ] || err "请安装 ${packages[*]} 后重试。"
+  log "正在安装缺少的依赖： ${packages[*]}"
   if command -v apk >/dev/null 2>&1; then
     apk add --no-cache "${packages[@]}"
   elif command -v apt-get >/dev/null 2>&1; then
@@ -381,7 +383,7 @@ ensure_native_tools() {
   elif command -v yum >/dev/null 2>&1; then
     yum install -y "${packages[@]}"
   else
-    err "Install ${packages[*]} and retry."
+    err "请安装 ${packages[*]} 后重试。"
   fi
 }
 
@@ -396,7 +398,7 @@ download_file() {
   elif command -v wget >/dev/null 2>&1; then
     wget -T 60 -O "$dest" "$url"
   else
-    err "Neither curl nor wget is installed. Install one with your system package manager."
+    err "请先安装 curl 或 wget。"
   fi
 }
 
@@ -407,12 +409,12 @@ verify_sha256() {
   elif command -v shasum >/dev/null 2>&1; then
     actual="$(shasum -a 256 "$file" | awk '{print $1}')"
   else
-    err "Neither sha256sum nor shasum found; refusing unverified binary."
+    err "找不到 SHA-256 校验工具，已停止安装。"
   fi
   if [ "$actual" != "$expected" ]; then
-    err "SHA-256 mismatch! expected=$expected actual=$actual"
+    err "SHA-256 校验失败，已停止安装。"
   fi
-  log "SHA-256 verified: ${actual:0:16}..."
+  log "SHA-256 校验通过： ${actual:0:16}..."
 }
 
 # Offline Ed25519 manifest.json.sig verification via openssl pkeyutl with pure-stdlib python3 fallback (AGENT-10)
@@ -520,10 +522,10 @@ verify_manifest_ed25519() {
   command -v openssl >/dev/null 2>&1 && has_openssl="true"
   command -v python3 >/dev/null 2>&1 && has_python3="true"
   if [ "$has_openssl" = "false" ] && [ "$has_python3" = "false" ]; then
-    err "Either openssl (1.1.1+) or python3 is required to verify offline Ed25519 manifest.json.sig."
+    err "验证签名需要 OpenSSL 1.1.1+ 或 Python 3。"
   fi
-  [ -s "$manifest_file" ] || err "manifest.json is missing or empty; refusing unverified installation."
-  [ -s "$sig_file" ] || err "manifest.json.sig is missing or empty; refusing unverified installation."
+  [ -s "$manifest_file" ] || err "manifest.json 缺失或为空，已停止安装。"
+  [ -s "$sig_file" ] || err "manifest.json.sig 缺失或为空，已停止安装。"
 
   # Construct Ed25519 SubjectPublicKeyInfo DER: 302a300506032b6570032100 || <32-byte pubkey>
   local pub_der="${tmp_dir}/release_pub.der"
@@ -557,11 +559,11 @@ verify_manifest_ed25519() {
     if printf '%s' "$sig_txt" | grep -Eq '^[0-9a-fA-F]{128}$'; then
       hex_to_bin "$sig_txt" "$sig_bin"
     elif [ "$has_openssl" = "true" ]; then
-      printf '%s' "$sig_txt" | openssl base64 -d -A > "$sig_bin" 2>/dev/null || err "Invalid manifest.json.sig encoding."
+      printf '%s' "$sig_txt" | openssl base64 -d -A > "$sig_bin" 2>/dev/null || err "签名文件编码无效。"
     elif [ "$has_python3" = "true" ]; then
-      python3 -c 'import base64,sys; sys.stdout.buffer.write(base64.b64decode(sys.argv[1]))' "$sig_txt" > "$sig_bin" 2>/dev/null || err "Invalid manifest.json.sig encoding."
+      python3 -c 'import base64,sys; sys.stdout.buffer.write(base64.b64decode(sys.argv[1]))' "$sig_txt" > "$sig_bin" 2>/dev/null || err "签名文件编码无效。"
     else
-      err "Invalid manifest.json.sig encoding."
+      err "签名文件编码无效。"
     fi
   fi
 
@@ -581,23 +583,23 @@ verify_manifest_ed25519() {
     if [ "$has_openssl" = "true" ]; then
       hex_to_bin "302a300506032b6570032100${candidate_pk}" "$pub_der"
       if openssl pkeyutl -verify -pubin -keyform DER -inkey "$pub_der" -rawin -in "$dom_msg" -sigfile "$sig_bin" >/dev/null 2>&1; then
-        log "Offline Ed25519 manifest.json.sig verified (pubkey=${candidate_pk:0:12}...)"
+        log "Ed25519 签名验证通过 (pubkey=${candidate_pk:0:12}...)"
         return 0
       fi
       if openssl pkeyutl -verify -pubin -keyform DER -inkey "$pub_der" -rawin -in "$manifest_file" -sigfile "$sig_bin" >/dev/null 2>&1; then
-        log "Offline Ed25519 manifest.json.sig verified (raw mode, pubkey=${candidate_pk:0:12}...)"
+        log "Ed25519 签名验证通过 (raw mode, pubkey=${candidate_pk:0:12}...)"
         return 0
       fi
     fi
     # Fallback for macOS LibreSSL or older OpenSSL (<1.1.1) lacking Ed25519 pkeyutl -rawin
     if [ "$has_python3" = "true" ]; then
       if verify_manifest_ed25519_python3 "$manifest_file" "$sig_bin" "$candidate_pk" >/dev/null 2>&1; then
-        log "Offline Ed25519 manifest.json.sig verified via python3 (pubkey=${candidate_pk:0:12}...)"
+        log "Ed25519 签名验证通过 via python3 (pubkey=${candidate_pk:0:12}...)"
         return 0
       fi
     fi
   done
-  err "Offline Ed25519 signature verification FAILED for manifest.json.sig! Aborting installation."
+  err "Ed25519 签名验证失败，已停止安装。"
 }
 
 extract_manifest_sha256() {
@@ -623,41 +625,67 @@ write_ticket() (
   mv -f "$temp" "$DATA_DIR/install.ticket"
 )
 
+show_network_status() {
+  local status_file="$1" lp ap
+  lp="$(sed -n 's/.*"listen_port":[[:space:]]*\([0-9]*\).*/\1/p' "$status_file")"
+  ap="$(sed -n 's/.*"advertise_port":[[:space:]]*\([0-9]*\).*/\1/p' "$status_file")"
+  log "公网端口：${ap:-未知}  本机端口：${lp:-未知}"
+  if grep -q '"port_managed": true' "$status_file"; then log "端口由控制台托管，修改请前往控制台。"; fi
+  if ! grep -q '"online":[[:space:]]*true' "$status_file"; then
+    warn "主站未连接。"
+  elif grep -q '"reachability":[[:space:]]*"public"' "$status_file"; then
+    log "主站已连接，公网入站验证通过。"
+  elif grep -q '"port_error": "PORT_NOT_ALLOWED"' "$status_file"; then
+    warn "主站已连接，平台不允许此端口，请修改端口。"
+  elif [ "$lp" = 0 ]; then
+    log "主站已连接，当前仅出站，未监听 TCP 端口。"
+    if [ -f "$DATA_DIR/network.json" ] && grep -Eq '"listen_port":[1-9]' "$DATA_DIR/network.json"; then
+      warn "预设端口监听失败，请检查是否被其他程序占用。"
+    fi
+  else
+    warn "主站已连接，入站验证未通过，当前仅出站。请检查 TCP 映射、防火墙和安全组。"
+    log "可执行 cd /opt/byflx && ./agent port 修改端口。"
+  fi
+}
+
 wait_for_probe_result() {
   local status_file="${DATA_DIR}/status.json"
   local waited=0
-  log "Waiting for Agent authentication..."
+  log "正在连接主站并验证入站能力…"
   while [ "$waited" -lt 30 ]; do
     if [ -f "$status_file" ] && grep -q '"state"[[:space:]]*:[[:space:]]*"rejected"' "$status_file"; then
-      err "Agent access rejected. Check account access and copy a new installation command from the console."
+      err "主站拒绝接入。请检查账号状态、票据是否过期或已使用，再复制新命令。"
     fi
     if [ -f "$status_file" ] && grep -q '"online"[[:space:]]*:[[:space:]]*true' "$status_file"; then
-      if grep -q '"reachability"[[:space:]]*:[[:space:]]*"public"' "$status_file"; then
-        log "Connected. Waiting for tasks."
-      else
-        log "Connected (outbound only). Waiting for a reachable peer."
+      show_network_status "$status_file"
+      if [ -t 0 ] && [ "${NON_INTERACTIVE:-false}" = false ] &&
+         grep -q '"prefer_family":6' "$DATA_DIR/network.json" &&
+         ! grep -Eq '"reachability": "public"|"port_managed": true' "$status_file"; then
+        local retry=""
+        read -r -p "IPv6 入站未通过，是否改用 IPv4 NAT 映射端口？[y/N] " retry || true
+        if [[ "$retry" = [yY] ]]; then "$MANAGER_PATH" port; fi
       fi
-      return
+      return 0
     fi
     sleep 1
     waited=$((waited + 1))
   done
-  warn "Installed; connection not confirmed. Check the console or Agent logs."
+  warn "服务已安装，尚未确认连接。请查看控制台或 Agent 日志。"
   return 2
 }
 
 resolve_install_layout() {
-  [ ! -L "$INSTALL_ROOT" ] && [ ! -L "$INSTALL_DIR" ] && [ ! -L "$UNIT_PATH" ] || err "Refusing a symlinked Agent path."
+  [ ! -L "$INSTALL_ROOT" ] && [ ! -L "$INSTALL_DIR" ] && [ ! -L "$UNIT_PATH" ] || err "安装路径不能是符号链接。"
   local owner mode platform
   platform="$(uname -s)"
   if [ -d "$INSTALL_ROOT" ]; then
-    [ "$(cd -P -- "$INSTALL_ROOT" && pwd -P)" = "$INSTALL_ROOT" ] || err "Unexpected Agent installation path."
+    [ "$(cd -P -- "$INSTALL_ROOT" && pwd -P)" = "$INSTALL_ROOT" ] || err "安装路径异常。"
     if [ "$platform" = "Darwin" ]; then
       read -r owner mode < <(stat -f '%u %Lp' "$INSTALL_ROOT")
     else
       read -r owner mode < <(stat -c '%u %a' -- "$INSTALL_ROOT")
     fi
-    [ "$owner" = "0" ] && (( (8#$mode & 022) == 0 )) || err "Agent installation directory must be root-owned and writable only by root."
+    [ "$owner" = "0" ] && (( (8#$mode & 022) == 0 )) || err "安装目录必须由 root 拥有且仅 root 可写。"
   fi
   if [ -f "$LEGACY_CONFIG_DIR/agent.env" ] &&
      { [ ! -f "$CONFIG_DIR/agent.env" ] || grep -Fxq "EnvironmentFile=$LEGACY_CONFIG_DIR/agent.env" "$UNIT_PATH" 2>/dev/null; }; then
@@ -675,21 +703,21 @@ resolve_install_layout() {
   DATA_DIR="$(validate_safe_dir "--data-dir" "$DATA_DIR")"
   case "$DATA_DIR/" in
     "$INSTALL_ROOT/"|"$INSTALL_DIR/"*|"$MANAGER_PATH/"*|"$CONFIG_DIR/"*|"$LEGACY_CONFIG_DIR/"*)
-      err "Agent data directory must be separate from the program and configuration directories." ;;
+      err "数据目录必须与程序和配置目录分开。" ;;
   esac
   case "$INSTALL_ROOT/" in
-    "$DATA_DIR/"*) err "Agent data directory cannot contain the installation directory." ;;
+    "$DATA_DIR/"*) err "数据目录不能包含安装目录。" ;;
   esac
-  [ ! -L "$DATA_DIR" ] && [ ! -L "$CONFIG_DIR" ] && [ ! -L "$CONFIG_DIR/agent.env" ] || err "Refusing symlinked Agent configuration or data."
+  [ ! -L "$DATA_DIR" ] && [ ! -L "$CONFIG_DIR" ] && [ ! -L "$CONFIG_DIR/agent.env" ] || err "数据和配置不能使用符号链接。"
   local dir="$DATA_DIR"
   while [ ! -e "$dir" ] && [ ! -L "$dir" ]; do dir="${dir%/*}"; dir="${dir:-/}"; done
   local resolved
-  resolved="$(cd -P -- "$dir" && pwd -P)" || err "Invalid Agent data path: $DATA_DIR"
+  resolved="$(cd -P -- "$dir" && pwd -P)" || err "数据目录无效： $DATA_DIR"
   if [ "$platform" = "Darwin" ]; then
     case "$dir" in /var|/var/*|/tmp|/tmp/*) dir="/private$dir" ;; esac
   fi
-  [ "$resolved" = "$dir" ] || err "Agent data path must resolve to itself: $DATA_DIR"
-  [ ! -d "$MANAGER_PATH" ] && [ ! -L "$MANAGER_PATH" ] || err "The Agent command path must be a regular file: $MANAGER_PATH"
+  [ "$resolved" = "$dir" ] || err "数据目录不能重定向： $DATA_DIR"
+  [ ! -d "$MANAGER_PATH" ] && [ ! -L "$MANAGER_PATH" ] || err "管理命令必须是普通文件： $MANAGER_PATH"
 }
 
 uninstall_agent() {
@@ -705,11 +733,11 @@ uninstall_agent() {
   if [ "$purge" = "true" ]; then
     case "$(basename "$DATA_DIR" | tr '[:upper:]' '[:lower:]')" in
       *byflx*|*fluxnet*|*bytetide*) ;;
-      *) [ "$DATA_DIR" = "$INSTALL_ROOT/data" ] || err "Refusing --purge on non-ByFlx directory: $DATA_DIR" ;;
+      *) [ "$DATA_DIR" = "$INSTALL_ROOT/data" ] || err "拒绝删除非 ByFlx 目录： $DATA_DIR" ;;
     esac
   fi
   if [ -f "$UNIT_PATH" ]; then
-    command -v systemctl >/dev/null 2>&1 || err "systemctl is required to uninstall the installed Agent service."
+    command -v systemctl >/dev/null 2>&1 || err "卸载服务需要 systemctl。"
     systemctl stop "$SERVICE_NAME"
     systemctl disable "$SERVICE_NAME"
     rm -f -- "$UNIT_PATH"
@@ -722,19 +750,19 @@ uninstall_agent() {
   rmdir -- "$INSTALL_DIR" 2>/dev/null || true
   if [ "$purge" = "true" ]; then
     rm -f -- "$CONFIG_DIR/agent.env"
-    for file in install.ticket docker-install.id access.key coordinator.pin endpoint.key endpoint.meta.json fluxnet.key quota.json status.json tls.crt tls.key pending_receipts.json upgrade.pending .local_limits.sha256 .local_limits.pending; do
+    for file in network.json install.ticket docker-install.id access.key coordinator.pin endpoint.key endpoint.meta.json fluxnet.key quota.json status.json tls.crt tls.key pending_receipts.json upgrade.pending .local_limits.sha256 .local_limits.pending; do
       rm -f -- "$DATA_DIR/$file"
     done
     rmdir -- "$CONFIG_DIR" 2>/dev/null || true
-    for file in "$DATA_DIR"/.status-* "$DATA_DIR"/.pending-receipts-* "$DATA_DIR"/.access-key-* "$DATA_DIR"/.local-limits-hash-* "$DATA_DIR"/.quota-*.tmp "$DATA_DIR"/.byflx-id-*.tmp "$DATA_DIR"/.upgrade-pending-*.tmp; do
+    for file in "$DATA_DIR"/.network-* "$DATA_DIR"/.network.* "$DATA_DIR"/.status-* "$DATA_DIR"/.pending-receipts-* "$DATA_DIR"/.access-key-* "$DATA_DIR"/.local-limits-hash-* "$DATA_DIR"/.quota-*.tmp "$DATA_DIR"/.byflx-id-*.tmp "$DATA_DIR"/.upgrade-pending-*.tmp; do
       if [ -f "$file" ] || [ -L "$file" ]; then rm -f -- "$file"; fi
     done
     rmdir -- "$DATA_DIR" 2>/dev/null || true
     rm -f -- "$MANAGER_PATH"
     rmdir -- "$INSTALL_ROOT" 2>/dev/null || true
-    log "ByFlx Agent, configuration and node data removed."
+    log "已删除程序、配置和节点数据。"
   else
-    log "ByFlx Agent program removed. Configuration and node data remain at $CONFIG_DIR and $DATA_DIR."
+    log "已卸载程序，配置和数据保留在 $CONFIG_DIR 和 $DATA_DIR。"
   fi
 }
 
@@ -767,7 +795,7 @@ select_install_mode() {
   if [ -f "$DOCKER_DIR/compose.yaml" ]; then
     DOCKER_MODE=true
   elif [ -e "$UNIT_PATH" ] || [ -e "$BIN_PATH" ] || [ -f "$CONFIG_DIR/agent.env" ] || [ -e "$DATA_DIR/fluxnet.key" ]; then
-    [ "$DOCKER_MODE" = false ] || err "Native installation found. Keep its original mode to preserve the node identity."
+    [ "$DOCKER_MODE" = false ] || err "检测到原生安装，请沿用原安装模式以保留节点身份。"
   elif [ "$DOCKER_MODE" = false ] && [ "$(uname -s)" = Linux ] && [ "$DEV_MODE" = false ]; then
     if { [ -f /etc/synoinfo.conf ] || [ -f /etc/config/uLinux.conf ]; } && command -v docker >/dev/null 2>&1; then
       DOCKER_MODE=true
@@ -844,6 +872,75 @@ EOF
   exit 2
 )
 
+# Use the verified, staged binary as the service user. stdout is only
+# the proposed configuration; prompts and diagnostics go to the terminal.
+network_wizard() {
+  local binary="$1" mode="$2" ssh_port="${SSH_CONNECTION:-}"
+  ssh_port="${ssh_port##* }"
+  local -a args=(-network-setup "$mode" -server "$SERVER_URL" -data-dir "$DATA_DIR" "-port=${PORT_SPEC:-}")
+  if [ "${DEV_MODE:-false}" = true ]; then args+=(-dev); fi
+  if [[ "$ssh_port" =~ ^[0-9]{1,5}$ ]]; then args+=(-ssh-port "$ssh_port"); fi
+  if [ -t 0 ] && [ "${NON_INTERACTIVE:-false}" = false ]; then args+=(-interactive); fi
+  if command -v runuser >/dev/null 2>&1; then
+    runuser -u "$SERVICE_USER" -- env -i PATH=/usr/bin:/bin "$binary" "${args[@]}"
+  elif command -v sudo >/dev/null 2>&1; then
+    sudo -u "$SERVICE_USER" -- env -i PATH=/usr/bin:/bin "$binary" "${args[@]}"
+  else
+    # BusyBox su otherwise consumes the Agent flags as its own options.
+    su -s /bin/sh -c 'exec env -i PATH=/usr/bin:/bin "$@"' -- "$SERVICE_USER" sh "$binary" "${args[@]}"
+  fi
+}
+
+apply_network() (
+  local src="$1" tmp
+  [ -s "$src" ] && [ ! -d "$DATA_DIR/network.json" ] || err "端口配置无效，未应用。"
+  tmp="$(mktemp "$DATA_DIR/.network.XXXXXXXX")"
+  trap 'rm -f -- "$tmp"' EXIT
+  cat "$src" > "$tmp"
+  chmod 0600 "$tmp"
+  chown "$SERVICE_USER" "$tmp"
+  mv -f -- "$tmp" "$DATA_DIR/network.json"
+)
+
+# Back up only replaceable files, never overwrite identity, quota or receipts.
+native_transaction() (
+  local transaction service_file file i
+  local -a files
+  transaction="$(mktemp -d "$INSTALL_ROOT/.previous.XXXXXXXX")"
+  service_file="$UNIT_PATH"
+  if [ "$OS" = darwin ]; then service_file=/Library/LaunchDaemons/com.byflx.agent.plist
+  elif ! has_systemd; then service_file=/etc/init.d/byflx-agent; fi
+  files=("$BIN_PATH" "$MANAGER_PATH" "$CONFIG_DIR/agent.env" "$service_file" "$DATA_DIR/network.json" "$DATA_DIR/install.ticket")
+  finish_transaction() {
+    local rc=$?
+    trap - EXIT
+    set +e
+    if [ "$rc" -ne 0 ] && [ -e "$transaction/changed" ] && [ -f "$transaction/0" ] && [ ! -e "$transaction/started" ]; then
+      warn "安装未完成，正在恢复之前的版本。"
+      for i in "${!files[@]}"; do
+        file="${files[$i]}"
+        if [ -f "$transaction/$i" ]; then
+          mv -f -- "$transaction/$i" "$file" || warn "请检查恢复文件：$file"
+        elif [ -e "$transaction/stopped" ]; then
+          rm -f -- "$file"
+        fi
+      done
+      if [ -e "$transaction/running" ]; then
+        if [ "$OS" = darwin ]; then launchctl bootstrap system "$service_file"
+        elif has_systemd; then systemctl daemon-reload && systemctl restart "$SERVICE_NAME"
+        else rc-service "$SERVICE_NAME" restart; fi || warn "原服务未能自动恢复，请检查日志。"
+      fi
+    fi
+    rm -f -- "$transaction"/{0,1,2,3,4,5,network,changed,started,running,stopped}
+    rmdir "$transaction"
+    exit "$rc"
+  }
+  trap finish_transaction EXIT
+  install_binary
+  install_manager
+  write_systemd_service
+)
+
 install_manager() (
   local manager_tmp
   manager_tmp="$(mktemp "$INSTALL_ROOT/.agent.XXXXXXXX")"
@@ -856,23 +953,21 @@ install_manager() (
     done
     # Read DATA_DIR from the installed service configuration on uninstall.
     printf 'DATA_DIR=\n'
-    declare -f detect_compose docker_agent_compose log err reject_unsafe_chars validate_safe_dir require_root resolve_install_layout uninstall_agent
+    declare -f network_wizard apply_network show_network_status warn detect_compose docker_agent_compose log err reject_unsafe_chars validate_safe_dir require_root resolve_install_layout uninstall_agent
     cat <<'MANAGER_EOF'
 
 usage() {
   cat <<'USAGE_EOF'
-Usage: ./agent <command>
-  start | run      Start the Agent, or run in foreground without systemd
-  restart          Restart the Agent
-  stop             Stop the Agent
-  status           Show service status
-  logs [--follow]  Show recent service logs, optionally follow them
-  version          Show the installed Agent version
-  upgrade          Download and apply the latest signed Agent release
-  uninstall | delete
-                   Remove the service and binary, keeping config and node data
-  purge            Remove the Agent, its config and node data
-  help             Show this help
+用法：./agent <命令>
+  start | run       启动
+  restart | stop    重启 / 停止
+  status            服务状态
+  logs [--follow]   最近日志 / 持续查看
+  version | upgrade 版本 / 升级
+  port | network    修改端口 / 检测网络（原生安装）
+  uninstall | delete 卸载并保留数据
+  purge             删除程序及全部数据
+  help              显示帮助
 USAGE_EOF
 }
 
@@ -880,14 +975,14 @@ as_root() {
   if [ "$(id -u)" -eq 0 ]; then
     exec "$@"
   fi
-  command -v sudo >/dev/null 2>&1 || err "Run as root or install sudo."
+  command -v sudo >/dev/null 2>&1 || err "请使用 root 或安装 sudo。"
   exec sudo -- "$@"
 }
 
 command_name="${1:-help}"
 REPO="${REPO:-GiaoDiao/ByFlx-Agent}"
 if [ "$command_name" != "logs" ] && [ "$#" -gt 1 ]; then
-  err "Unexpected arguments. Run ./agent help."
+  err "参数无效，请执行 ./agent help。"
 fi
 if [ -f "$DOCKER_DIR/compose.yaml" ] || { [ -d "$DOCKER_DIR" ] && [ ! -x "$BIN_PATH" ]; }; then
   if [ "$command_name" != "help" ] && [ "$command_name" != "-h" ] && [ "$command_name" != "--help" ] && [ ! -r "$DOCKER_DIR/agent.env" ]; then
@@ -904,7 +999,7 @@ if [ -f "$DOCKER_DIR/compose.yaml" ] || { [ -d "$DOCKER_DIR" ] && [ ! -x "$BIN_P
         docker_agent_compose logs --tail 50 --follow
       elif [ "$#" -eq 1 ]; then
         docker_agent_compose logs --tail 50
-      else err "Usage: ./agent logs [--follow]."; fi ;;
+      else err "用法：./agent logs [--follow]."; fi ;;
     version) docker_agent_compose run --rm --no-deps byflx-agent -version ;;
     delete|uninstall) docker_agent_compose down ;;
     purge)
@@ -913,38 +1008,88 @@ if [ -f "$DOCKER_DIR/compose.yaml" ] || { [ -d "$DOCKER_DIR" ] && [ ! -x "$BIN_P
       docker_agent_compose down --volumes
       rm -f -- "$DOCKER_DIR/agent.env" "$DOCKER_DIR/compose.yaml" "$MANAGER_PATH"
       rmdir -- "$DOCKER_DIR" "$INSTALL_ROOT" 2>/dev/null || true ;;
-    *) err "Unknown command: $command_name. Run ./agent help." ;;
+    *) err "未知命令，请执行 ./agent help。" ;;
   esac
+  exit 0
+fi
+
+
+# Native menu only. Keep batch invocations and Docker commands non-interactive.
+if [ "$#" = 0 ] && [ -t 0 ]; then
+  printf '\n  ByFlx Agent · 管理面板\n\n'
+  if [ "$(id -u)" = 0 ]; then
+    resolve_install_layout
+    if [ -f "$DATA_DIR/status.json" ]; then
+      log "最近一次上报："
+      show_network_status "$DATA_DIR/status.json"
+    fi
+  fi
+  printf '  1. 运行状态       2. 启动服务       3. 停止服务\n'
+  printf '  4. 重启服务       5. 查看日志       6. 修改端口\n'
+  printf '  7. 网络检测       8. 更新程序       9. 卸载并保留数据\n  0. 退出\n'
+  read -r -p "请选择操作：" choice
+  case "$choice" in
+    1) command_name=status ;; 2) command_name=start ;; 3) command_name=stop ;;
+    4) command_name=restart ;; 5) command_name=logs ;; 6) command_name=port ;;
+    7) command_name=network ;; 8) command_name=upgrade ;;
+    9) read -r -p "确认卸载？[y/N] " confirm
+       [[ "$confirm" = y || "$confirm" = Y ]] || exit 0
+       command_name=uninstall ;;
+    0|'') exit 0 ;; *) err "无效选项。" ;;
+  esac
+  set -- "$command_name"
+fi
+
+if [ "$command_name" = port ] || [ "$command_name" = network ]; then
+  [ "$(id -u)" = 0 ] || as_root "$MANAGER_PATH" "$command_name"
+  resolve_install_layout
+  SERVER_URL="$(sed -n 's/^SERVER_URL=//p' "$CONFIG_DIR/agent.env" | tail -1)"
+  DEV_MODE="$(sed -n 's/^DEV_MODE=//p' "$CONFIG_DIR/agent.env" | tail -1)"
+  if [ "$command_name" = network ]; then
+    network_wizard "$BIN_PATH" check
+    if [ -f "$DATA_DIR/status.json" ]; then
+      log "最近一次主站验证结果（不是实时服务状态）："
+      show_network_status "$DATA_DIR/status.json"
+    fi
+    exit 0
+  fi
+  log "修改成功后会重启服务。已由控制台托管的端口，请在控制台修改。"
+  proposed="$(mktemp "$INSTALL_ROOT/.network.XXXXXXXX")"
+  trap 'rm -f -- "$proposed"' EXIT
+  network_wizard "$BIN_PATH" edit > "$proposed"
+  apply_network "$proposed"
+  "$MANAGER_PATH" restart
+  log "端口设置已保存，可执行 ./agent network 查看最近验证结果。"
   exit 0
 fi
 
 run_foreground() {
   [ "$(id -u)" -eq 0 ] || as_root "$MANAGER_PATH" run
   resolve_install_layout
-  [ -f "$CONFIG_DIR/agent.env" ] || err "Agent configuration is missing."
+  [ -f "$CONFIG_DIR/agent.env" ] || err "找不到 Agent 配置。"
   local line name value
   local -a agent_env=()
   while IFS= read -r line || [ -n "$line" ]; do
     case "$line" in
       ''|'#'*) continue ;;
       *=*) name="${line%%=*}"; value="${line#*=}" ;;
-      *) err "Invalid Agent environment file." ;;
+      *) err "环境配置文件无效。" ;;
     esac
-    [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || err "Invalid Agent environment variable."
+    [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || err "环境变量无效。"
     # Use the installer's KEY=value format as data. Never execute config contents.
     agent_env+=("$name=$value")
   done < "$CONFIG_DIR/agent.env"
   if command -v runuser >/dev/null 2>&1; then
     exec runuser -u "$SERVICE_USER" -- env -i PATH=/usr/bin:/bin "${agent_env[@]}" "$BIN_PATH"
   fi
-  command -v sudo >/dev/null 2>&1 || err "Foreground mode requires runuser or sudo."
+  command -v sudo >/dev/null 2>&1 || err "前台运行需要 runuser 或 sudo。"
   exec sudo -u "$SERVICE_USER" -- env -i PATH=/usr/bin:/bin "${agent_env[@]}" "$BIN_PATH"
 }
 
 case "$command_name" in
   help|-h|--help) usage ;;
   version)
-    [ -x "$BIN_PATH" ] || err "Agent binary not found at $BIN_PATH."
+    [ -x "$BIN_PATH" ] || err "找不到 Agent 程序：$BIN_PATH。"
     exec "$BIN_PATH" -version
     ;;
   start|run|stop|restart|status)
@@ -962,10 +1107,10 @@ case "$command_name" in
     if [ ! -f "$UNIT_PATH" ] || [ ! -d /run/systemd/system ]; then
       case "$command_name" in
         start|run) run_foreground ;;
-        *) err "Foreground mode uses Ctrl+C to stop. Use ./agent run to launch it again." ;;
+        *) err "前台运行使用 Ctrl+C 停止，使用 ./agent run 重新启动。" ;;
       esac
     fi
-    command -v systemctl >/dev/null 2>&1 || err "This command requires systemd."
+    command -v systemctl >/dev/null 2>&1 || err "此命令需要 systemd。"
     if [ "$command_name" = "run" ]; then command_name=start; fi
     if [ "$command_name" = "status" ]; then
       exec systemctl --no-pager status "$SERVICE_NAME.service"
@@ -974,7 +1119,7 @@ case "$command_name" in
     ;;
   upgrade)
     resolve_install_layout
-    [ -x "$BIN_PATH" ] || err "Agent binary not found at $BIN_PATH."
+    [ -x "$BIN_PATH" ] || err "找不到 Agent 程序：$BIN_PATH。"
     restart_manager=""
     if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$SERVICE_NAME.service"; then
       restart_manager="systemd"
@@ -998,12 +1143,12 @@ case "$command_name" in
     esac
     ;;
   logs)
-    command -v journalctl >/dev/null 2>&1 || err "This command requires journalctl."
+    command -v journalctl >/dev/null 2>&1 || err "此命令需要 journalctl。"
     case "$#" in
       1) as_root journalctl --no-pager -u "$SERVICE_NAME.service" -n 50 ;;
-      2) [ "$2" = "--follow" ] || err "Usage: ./agent logs [--follow]."
+      2) [ "$2" = "--follow" ] || err "用法：./agent logs [--follow]."
          as_root journalctl --no-pager -u "$SERVICE_NAME.service" -n 50 -f ;;
-      *) err "Usage: ./agent logs [--follow]." ;;
+      *) err "用法：./agent logs [--follow]." ;;
     esac
     ;;
   uninstall|delete|purge)
@@ -1015,13 +1160,13 @@ case "$command_name" in
       uninstall_agent false
     fi
     ;;
-  *) err "Unknown command: $command_name. Run ./agent help." ;;
+  *) err "未知命令，请执行 ./agent help。" ;;
 esac
 MANAGER_EOF
   } > "$manager_tmp"
   chmod 0755 "$manager_tmp"
   mv -f -- "$manager_tmp" "$MANAGER_PATH"
-  log "Manage the Agent: cd $INSTALL_ROOT && ./agent help"
+  log "管理命令：cd $INSTALL_ROOT && ./agent"
 )
 
 run_unprivileged_version_check() {
@@ -1053,12 +1198,12 @@ install_binary() (
   # The parent is root-owned, so the service user cannot replace the bin
   # directory itself. All root-created files stay outside the writable bin.
   local install_parent="${INSTALL_DIR%/*}"
-  [ ! -L "$install_parent" ] && [ ! -L "$INSTALL_DIR" ] || err "Refusing symlinked installation directories."
+  [ ! -L "$install_parent" ] && [ ! -L "$INSTALL_DIR" ] || err "安装目录不能是符号链接。"
   mkdir -p -m 0755 "$install_parent"
   if [ "$OS" = "linux" ]; then
     local parent_uid parent_mode
     read -r parent_uid parent_mode < <(stat -c '%u %a' -- "$install_parent")
-    [ "$parent_uid" = "0" ] && (( (8#$parent_mode & 022) == 0 )) || err "Installation parent must be root-owned and writable only by root."
+    [ "$parent_uid" = "0" ] && (( (8#$parent_mode & 022) == 0 )) || err "安装父目录必须由 root 拥有且仅 root 可写。"
   fi
   mkdir -p "$INSTALL_DIR"
   local base_url
@@ -1080,34 +1225,34 @@ install_binary() (
   chmod 0711 "$tmp_dir"
   umask 077
   if [ "$OS" = "linux" ] && [ "$(stat -c %d -- "$tmp_dir")" != "$(stat -c %d -- "$INSTALL_DIR")" ]; then
-    err "Install staging and destination must be on the same filesystem."
+    err "安装暂存和目标目录必须位于同一文件系统。"
   fi
 
-  log "Downloading ${asset} from GitHub (${REPO} @ ${VERSION})..."
-  download_file "${base_url}/${asset}" "${tmp_dir}/${asset}"
+  log "正在下载 ${asset}（${REPO} @ ${VERSION}）…"
+  download_file "${base_url}/${asset}" "${tmp_dir}/${asset}" || err "安装包下载失败，请检查网络或更换下载源。"
   local expected_hash=""
   if [ -n "$RELEASE_PUBKEY_HEX" ] || [ -n "$RELEASE_PUBKEY_2_HEX" ]; then
-    download_file "${base_url}/manifest.json" "${tmp_dir}/manifest.json" || err "Could not download the signed release manifest."
-    download_file "${base_url}/manifest.json.sig" "${tmp_dir}/manifest.json.sig" || err "Could not download the release manifest signature."
+    download_file "${base_url}/manifest.json" "${tmp_dir}/manifest.json" || err "下载签名清单失败，请检查网络和发布版本。"
+    download_file "${base_url}/manifest.json.sig" "${tmp_dir}/manifest.json.sig" || err "下载签名失败，请检查网络后重试。"
     verify_manifest_ed25519 "${tmp_dir}/manifest.json" "${tmp_dir}/manifest.json.sig" "$RELEASE_PUBKEY_HEX" "$tmp_dir"
     expected_hash="$(extract_manifest_sha256 "${tmp_dir}/manifest.json" "$asset")"
-    [ -n "$expected_hash" ] || err "Signed manifest does not contain a valid SHA-256 for ${asset}."
+    [ -n "$expected_hash" ] || err "签名清单缺少 ${asset} 的有效校验值。"
   else
-    download_file "${base_url}/SHA256SUMS" "${tmp_dir}/SHA256SUMS" || err "Could not download the release checksum list."
+    download_file "${base_url}/SHA256SUMS" "${tmp_dir}/SHA256SUMS" || err "下载校验清单失败。"
     expected_hash="$(awk -v asset="$asset" '
       ($2 == asset || $2 == "*" asset) && length($1) == 64 && $1 !~ /[^0-9a-fA-F]/ {
         print tolower($1)
         exit
       }
     ' "${tmp_dir}/SHA256SUMS")"
-    [ -n "$expected_hash" ] || err "No valid checksum for ${asset} in SHA256SUMS."
+    [ -n "$expected_hash" ] || err "校验清单中找不到 ${asset}。"
     # Cross-check the manifest when the release also publishes a signature.
     if download_file "${base_url}/manifest.json" "${tmp_dir}/manifest.json" 2>/dev/null &&
        download_file "${base_url}/manifest.json.sig" "${tmp_dir}/manifest.json.sig" 2>/dev/null; then
       local manifest_hash
       manifest_hash="$(extract_manifest_sha256 "${tmp_dir}/manifest.json" "$asset")"
       if [ -n "$manifest_hash" ] && [ "$manifest_hash" != "$expected_hash" ]; then
-        err "SHA-256 mismatch between SHA256SUMS and manifest.json!"
+        err "两个清单的 SHA-256 不一致。"
       fi
     fi
   fi
@@ -1116,13 +1261,24 @@ install_binary() (
   local member staged="${tmp_dir}/agent" version_output
   # Stream a single verified archive member into a root-created regular file.
   member="$(tar -tzf "${tmp_dir}/${asset}" | agent_archive_members)"
-  [[ -n "$member" && "$member" != *$'\n'* ]] || err "Expected exactly one Agent binary in the archive."
+  [[ -n "$member" && "$member" != *$'\n'* ]] || err "安装包中应有且仅有一个 Agent 程序。"
   tar -xOzf "${tmp_dir}/${asset}" -- "$member" > "$staged"
   chmod 0755 "$staged"
-  version_output="$(run_unprivileged_version_check "$staged" 2>&1)" || err "Downloaded binary failed unprivileged -version self-check."
+  version_output="$(run_unprivileged_version_check "$staged" 2>&1)" || err "程序自检失败，未替换现有程序。"
+
+  if [ "$ACTION" = install ]; then
+    network_wizard "$staged" install > "$transaction/network"
+    [ -s "$transaction/network" ] || err "下载的 Agent 不支持网络配置，未替换现有程序。"
+    for i in 0 1 2 3; do
+      file="${files[$i]}"
+      [ ! -L "$file" ] || err "不支持符号链接：$file"
+      if [ -f "$file" ]; then cp -p -- "$file" "$transaction/$i"; fi
+    done
+    touch "$transaction/changed"
+  fi
 
   if [ "$OS" = "linux" ]; then
-    [ ! -d "$BIN_PATH" ] || err "Invalid installation target."
+    [ ! -d "$BIN_PATH" ] || err "安装目标无效。"
     mv -f -- "$staged" "$BIN_PATH"
     chmod 0755 "$INSTALL_DIR"
     if [ "$ALLOW_REMOTE_UPGRADE" = "true" ]; then
@@ -1131,14 +1287,14 @@ install_binary() (
       chown root:root "$INSTALL_DIR"
     fi
   else
-    [ ! -d "$BIN_PATH" ] || err "Agent binary path is a directory: $BIN_PATH"
+    [ ! -d "$BIN_PATH" ] || err "程序路径不能是目录： $BIN_PATH"
     mv -f -- "$staged" "$BIN_PATH"
   fi
   mkdir -p /usr/local/bin
   ln -sf "$BIN_PATH" "$SYMLINK_PATH"
   rm -rf -- "$tmp_dir"
   INSTALL_TMP_DIR=""
-  log "Installed binary -> ${BIN_PATH} (symlink ${SYMLINK_PATH}) ($version_output)"
+  log "程序已安装：${BIN_PATH}（$version_output）"
 )
 
 fix_agent_env_perms() {
@@ -1198,7 +1354,7 @@ write_systemd_service() (
   local tmp_env
   local -a resume=()
   tmp_env="$(mktemp "$CONFIG_DIR/.agent.env.XXXXXXXX")"
-  trap 'rm -f -- "$tmp_env"; if [ "${resume[0]:-}" ]; then "${resume[@]}" || warn "Could not restart the previous service."; fi' EXIT
+  trap 'rm -f -- "$tmp_env"; if [ "${resume[0]:-}" ]; then "${resume[@]}" || warn "无法恢复原有服务。"; fi' EXIT
   (
     umask 077
     {
@@ -1213,6 +1369,16 @@ write_systemd_service() (
     } > "$tmp_env"
   )
   stop_native_for_reinstall
+  if [ -n "${transaction:-}" ]; then
+    if [ "${resume[0]:-}" ]; then touch "$transaction/running"; resume=(); fi
+    for i in 4 5; do
+      file="${files[$i]}"
+      [ ! -L "$file" ] || err "不支持符号链接：$file"
+      if [ -f "$file" ]; then cp -p -- "$file" "$transaction/$i"; fi
+    done
+    touch "$transaction/stopped"
+    apply_network "$transaction/network"
+  fi
   mv -f "$tmp_env" "$env_file"
 
   fix_agent_env_perms
@@ -1288,14 +1454,16 @@ EOF
     resume=()
     sleep 1
     if systemctl is-active --quiet "$SERVICE_NAME"; then
-      log "Service ${SERVICE_NAME} is running as non-root user '${SERVICE_USER}'!"
-      log "View logs: journalctl -u ${SERVICE_NAME} -f"
+      log "服务已启动，运行用户：${SERVICE_USER}。"
+      log "查看日志： journalctl -u ${SERVICE_NAME} -f"
+      if [ -n "${transaction:-}" ]; then touch "$transaction/started"; fi
       wait_for_probe_result
     else
-      err "Service failed to start; inspect: journalctl -u ${SERVICE_NAME} -n 30 --no-pager"
+      err "服务启动失败，请检查： journalctl -u ${SERVICE_NAME} -n 30 --no-pager"
     fi
   elif [ "$OS" = darwin ]; then
     local plist=/Library/LaunchDaemons/com.byflx.agent.plist
+    rm -f -- "$plist"
     /usr/bin/plutil -create xml1 "$plist"
     /usr/bin/plutil -insert Label -string com.byflx.agent "$plist"
     /usr/bin/plutil -insert UserName -string "$SERVICE_USER" "$plist"
@@ -1310,6 +1478,7 @@ EOF
     chmod 0644 "$plist"
     launchctl bootstrap system "$plist"
     resume=()
+    if [ -n "${transaction:-}" ]; then touch "$transaction/started"; fi
     wait_for_probe_result
   elif has_openrc; then
     cat > /etc/init.d/byflx-agent <<EOF
@@ -1324,10 +1493,13 @@ EOF
     chmod 0755 /etc/init.d/byflx-agent
     [ -L /etc/runlevels/default/byflx-agent ] || rc-update add byflx-agent default
     rc-service byflx-agent start
+    sleep 1
+    rc-service byflx-agent status >/dev/null || err "OpenRC 服务未能启动。"
     resume=()
+    if [ -n "${transaction:-}" ]; then touch "$transaction/started"; fi
     wait_for_probe_result
   else
-    err "No supported service manager detected."
+    err "未找到受支持的服务管理器。"
   fi
 )
 
@@ -1336,7 +1508,7 @@ resolve_install_layout
 if [ "$ACTION" = install ]; then
   select_install_mode
   mkdir -p -m 0755 "$INSTALL_ROOT"
-  mkdir "$INSTALL_ROOT/.install-lock" 2>/dev/null || err "Agent installation already running."
+  mkdir "$INSTALL_ROOT/.install-lock" 2>/dev/null || err "已有安装程序正在运行。"
   trap 'rmdir "$INSTALL_ROOT/.install-lock" 2>/dev/null || true' EXIT
 fi
 if [ "$DOCKER_MODE" = true ]; then
@@ -1375,29 +1547,27 @@ case "$ACTION" in
     install_manager
     if [ -f "$UNIT_PATH" ] && command -v systemctl >/dev/null 2>&1; then
       systemctl restart "$SERVICE_NAME"
-      log "Restarted ${SERVICE_NAME} with new binary."
+      log "已使用新版程序重启 ${SERVICE_NAME}。"
     fi
     ;;
   install)
     detect_platform
     if [ "$OS" = "darwin" ]; then SERVICE_USER=nobody; fi
-    [ -n "$SERVER_URL" ] || err "Missing --server <wss://your-domain/ws/agent> (or SERVER_URL env var)."
+    [ -n "$SERVER_URL" ] || err "请指定主站地址 --server。"
     validate_server_url "$SERVER_URL"
-    [ -n "$TICKET" ] || [ -f "$DATA_DIR/fluxnet.key" ] || err "Copy an installation command from the console."
+    [ -n "$TICKET" ] || [ -f "$DATA_DIR/fluxnet.key" ] || err "请从控制台复制安装命令。"
     if [ "$OS" = linux ] && ! has_systemd && ! has_openrc; then
-      err "Native installation requires systemd or OpenRC. Existing data has not been changed."
+      err "原生安装需要 systemd 或 OpenRC，未修改现有数据。"
     fi
     if [ -e "$DATA_DIR/fluxnet.key" ] || [ -L "$DATA_DIR/fluxnet.key" ]; then
-      [ -f "$DATA_DIR/fluxnet.key" ] && [ -s "$DATA_DIR/fluxnet.key" ] && [ ! -L "$DATA_DIR/fluxnet.key" ] || err "Restore the existing node identity before reinstalling."
-      log "Reinstalling in place; keeping the node identity and usage data in $DATA_DIR."
+      [ -f "$DATA_DIR/fluxnet.key" ] && [ -s "$DATA_DIR/fluxnet.key" ] && [ ! -L "$DATA_DIR/fluxnet.key" ] || err "请先恢复已有节点身份再重新安装。"
+      log "检测到已有安装，将保留节点身份与流量记录。"
     else
       for file in quota.json pending_receipts.json endpoint.key endpoint.meta.json; do
-        if [ -e "$DATA_DIR/$file" ] || [ -L "$DATA_DIR/$file" ]; then err "Missing node identity. Restore fluxnet.key before reinstalling."; fi
+        if [ -e "$DATA_DIR/$file" ] || [ -L "$DATA_DIR/$file" ]; then err "节点身份缺失，请先恢复 fluxnet.key 文件。"; fi
       done
     fi
-    log "Using native Agent ($OS/$ARCH)."
-    install_binary
-    install_manager
-    write_systemd_service
+    log "ByFlx Agent · 原生安装向导（$OS/$ARCH）"
+    native_transaction
     ;;
 esac

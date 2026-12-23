@@ -83,6 +83,7 @@ type AuthPayload struct {
 }
 
 type AuthAckPayload struct {
+	PortManaged            bool                  `json:"port_managed,omitempty"`
 	ConfigVersion          int64                 `json:"config_version"`
 	NodeID                 string                `json:"node_id"`
 	AccountAlias           string                `json:"account_alias"`
@@ -262,4 +263,20 @@ func MarshalEnvelope(msgType string, payload any) ([]byte, error) {
 		return nil, err
 	}
 	return json.Marshal(Envelope{Type: msgType, Payload: raw})
+}
+
+// InstallNetwork is returned only to the requesting host, before ticket redemption.
+type InstallNetwork struct {
+	IP      string `json:"ip"`
+	Default int    `json:"default_listen_port"`
+	Min     int    `json:"port_min"`
+	Max     int    `json:"port_max"`
+	Blocked []int  `json:"blocked_ports"`
+}
+
+type PortProbeResult struct {
+	Listen    int    `json:"listen_port"`
+	Advertise int    `json:"advertise_port"`
+	Public    bool   `json:"public"`
+	Error     string `json:"error,omitempty"`
 }

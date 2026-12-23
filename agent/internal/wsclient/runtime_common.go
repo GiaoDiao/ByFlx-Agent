@@ -19,6 +19,7 @@ const statusFilename = "status.json"
 // StatusSnapshot is written atomically to <dataDir>/status.json for install-agent.sh probe reporting
 // and Docker `-healthcheck` (§8.3, §9.1, §11). Contains ZERO secrets or access keys.
 type StatusSnapshot struct {
+	PortManaged   bool      `json:"port_managed,omitempty"`
 	NodeID        string    `json:"node_id"`
 	Version       string    `json:"version"`
 	Online        bool      `json:"online"`

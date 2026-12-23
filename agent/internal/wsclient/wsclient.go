@@ -44,6 +44,7 @@ const (
 )
 
 type Config struct {
+	PreferFamily       int
 	ServerURL          string
 	FluxToken          string
 	DataDir            string
@@ -80,6 +81,7 @@ type Client struct {
 	upgrading atomic.Bool
 
 	stateMu         sync.RWMutex
+	portManaged     bool
 	listenPort      int
 	advertisePort   int
 	reachability    string
@@ -302,6 +304,7 @@ func (c *Client) writeStatus(online bool) {
 	}
 	c.stateMu.RLock()
 	st := StatusSnapshot{
+		PortManaged:   c.portManaged,
 		NodeID:        c.id.NodeID,
 		Version:       c.cfg.Version,
 		Online:        online,
@@ -448,7 +451,18 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 	}
 
 	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	conn, resp, err := websocket.Dial(dialCtx, c.cfg.ServerURL, nil)
+	var conn *websocket.Conn
+	var resp *http.Response
+	if c.cfg.PreferFamily != 0 {
+		client := familyClient(c.cfg.PreferFamily)
+		defer client.CloseIdleConnections()
+		preferred, stop := context.WithTimeout(dialCtx, 5*time.Second)
+		conn, resp, err = websocket.Dial(preferred, c.cfg.ServerURL, &websocket.DialOptions{HTTPClient: client})
+		stop()
+	}
+	if conn == nil && resp == nil {
+		conn, resp, err = websocket.Dial(dialCtx, c.cfg.ServerURL, nil)
+	}
 	cancel()
 	if err != nil {
 		if resp != nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
@@ -791,6 +805,7 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 					log.Printf("[agent %s] coordinator time synchronized (host offset=%ds)", shortID(c.id.NodeID), skewSec)
 				}
 				c.stateMu.Lock()
+				c.portManaged = ack.PortManaged
 				c.reachability = ack.Reachability
 				c.lastProbeOK = ack.Reachability == "public"
 				c.probeError = ack.ProbeError
@@ -876,6 +891,22 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 				}
 				log.Printf("[agent %s] applied remote config_push (perTask=%dMB, interval=%ds)",
 					c.id.NodeID[:8], cfgPush.EffectiveLimits.LimitPerTaskBytes/(1024*1024), cfgPush.EffectiveLimits.MinTaskIntervalSec)
+			}
+
+		case "port_probe_result":
+			var result protocol.PortProbeResult
+			if authenticated.Load() && json.Unmarshal(env.Payload, &result) == nil {
+				c.stateMu.Lock()
+				if result.Listen == c.listenPort && result.Advertise == c.advertisePort {
+					c.reachability = "nat"
+					if result.Public {
+						c.reachability = "public"
+					}
+					c.lastProbeOK = result.Public
+					c.probeError = result.Error
+				}
+				c.stateMu.Unlock()
+				c.writeStatus(true)
 			}
 
 		case "secret_rotate_ack":
@@ -1094,27 +1125,41 @@ func (c *Client) handleHotPortSwitch(ctx context.Context, sendCh chan<- []byte, 
 	c.stateMu.RUnlock()
 
 	desiredAdv := targetPort
-	if targetAdvPort != nil && *targetAdvPort >= 0 {
+	if targetPort != 0 && targetAdvPort != nil && *targetAdvPort > 0 {
 		desiredAdv = *targetAdvPort
 	}
 	actualPort := curListen
 	var bindErrStr string
-	if targetPort != curListen {
-		p, err := c.transport.RebindListener(targetPort)
+	next := NetworkSettings{Listen: targetPort, Advertise: desiredAdv, Family: c.cfg.PreferFamily}
+	commit := func() error {
+		if c.cfg.InstallMode == "docker" || c.cfg.DataDir == "" {
+			return nil
+		}
+		return next.save(c.cfg.DataDir)
+	}
+	if !next.valid() {
+		bindErrStr = "invalid_port"
+	} else if targetPort != curListen {
+		p, err := c.transport.RebindAndCommit(targetPort, commit)
 		if err != nil {
 			bindErrStr = networkReason(err)
 			log.Printf("[agent %s] hot port switch to :%d failed (keeping :%d): %s", c.id.NodeID[:8], targetPort, curListen, bindErrStr)
 		} else {
 			actualPort = p
-			if targetAdvPort == nil {
-				desiredAdv = actualPort
-			}
 			log.Printf("[agent %s] hot-switched TLS data-plane port :%d -> :%d (advertise=%d)", c.id.NodeID[:8], curListen, actualPort, desiredAdv)
 		}
+	} else if err := commit(); err != nil {
+		bindErrStr = "network_save_failed"
 	}
-
 	if bindErrStr == "" {
 		c.stateMu.Lock()
+		c.portManaged = true
+		if c.listenPort != actualPort || c.advertisePort != desiredAdv {
+			c.reachability = "nat"
+			c.lastProbeOK = false
+			c.portError = ""
+			c.probeError = ""
+		}
 		c.listenPort = actualPort
 		c.advertisePort = desiredAdv
 		c.stateMu.Unlock()

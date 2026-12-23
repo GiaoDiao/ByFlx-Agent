@@ -1,0 +1,2 @@
+scripts/install-agent.sh text eol=lf
+scripts/test-install-agent.sh text eol=lf
