@@ -395,6 +395,15 @@ download_file() {
     return
   fi
   if command -v curl >/dev/null 2>&1; then
+    # Prefer IPv4 for release downloads. This is scoped to the current
+    # request and does not modify host DNS, routes or interfaces. Fall back
+    # to the default address family for IPv6-only hosts.
+    log "优先使用 IPv4 下载（仅本次请求，不修改宿主机网络）…"
+    if curl -4 -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 60 -o "$dest" "$url"; then
+      return 0
+    fi
+    rm -f -- "$dest"
+    log "IPv4 下载失败，尝试默认网络出口（可能是 IPv6）…"
     curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 60 -o "$dest" "$url"
   elif command -v wget >/dev/null 2>&1; then
     wget -T 60 -O "$dest" "$url"

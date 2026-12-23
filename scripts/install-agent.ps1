@@ -306,15 +306,30 @@ try {
 
   Write-Info "正在下载 $Asset（$Repo · $Version）…"
   function Get-InstallFile([string]$Name, [string]$Destination) {
+    $downloadUrl = "$BaseUrl/$Name"
+    $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
+    if ($curl) {
+      Write-Info "优先使用 IPv4 下载（仅本次请求，不修改宿主机网络）…"
+      & $curl.Source -4 -fL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 60 -o $Destination $downloadUrl
+      if ($LASTEXITCODE -eq 0) { return }
+      Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
+      Write-Info "IPv4 下载失败，尝试默认网络出口（可能是 IPv6）…"
+      & $curl.Source -fL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 60 -o $Destination $downloadUrl
+      if ($LASTEXITCODE -eq 0) { return }
+      Remove-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
+    }
+    $lastError = $null
     for ($attempt=1; $attempt -le 3; $attempt++) {
       try {
-        Invoke-WebRequest -UseBasicParsing -Uri "$BaseUrl/$Name" -OutFile $Destination -TimeoutSec 45
+        Invoke-WebRequest -UseBasicParsing -Uri $downloadUrl -OutFile $Destination -TimeoutSec 45
         return
       } catch {
-        if ($attempt -eq 3) { throw "下载 $Name 失败，请检查网络和发布版本。" }
+        $lastError = $_
+        if ($attempt -eq 3) { break }
         Start-Sleep -Seconds $attempt
       }
     }
+    throw "下载 $Name 失败，请检查网络和发布版本。"
   }
   Get-InstallFile $Asset $ZipPath
   if ($ReleasePubKey -or $ReleasePubKey2) {
