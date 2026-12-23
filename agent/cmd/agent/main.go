@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -35,6 +36,10 @@ var (
 
 func main() {
 	var (
+		networkSetup       = flag.String("network-setup", "", "原生安装端口向导：install、edit 或 check")
+		port               = flag.String("port", "", "公网端口[:本机端口]、0 或 auto")
+		interactive        = flag.Bool("interactive", false, "允许终端交互")
+		sshPort            = flag.Int("ssh-port", 0, "当前 SSH 端口")
 		showVersion        = flag.Bool("version", false, "Print ByFlx Agent version and exit")
 		runHealthcheck     = flag.Bool("healthcheck", false, "Check local status.json health (for Docker HEALTHCHECK) and exit")
 		runUpgrade         = flag.Bool("upgrade", false, "Self-upgrade binary from GitHub Releases and exit")
@@ -57,6 +62,23 @@ func main() {
 		geoHint       = flag.String("geo-hint", os.Getenv("GEO_HINT"), "Optional city geo hint for local dev")
 	)
 	flag.Parse()
+	if *networkSetup != "" {
+		if (*networkSetup != "install" && *networkSetup != "edit" && *networkSetup != "check") || wsclient.ValidateControlServerURL(*serverURL, *devMode) != nil {
+			log.Fatal("安装模式或主站地址无效")
+		}
+		wizard := wsclient.NetworkWizard{Mode: *networkSetup, Port: *port, SSHPort: *sshPort, Interactive: *interactive, Server: *serverURL, Dir: *dataDir, In: os.Stdin, Out: os.Stderr}
+		n, err := wizard.Run()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		if *networkSetup != "check" {
+			if err := json.NewEncoder(os.Stdout).Encode(n); err != nil {
+				log.Fatal(err)
+			}
+		}
+		return
+	}
 	if *prepareTicket {
 		if err := prepareBinding(*dataDir, os.Stdin); err != nil {
 			log.Fatal(err)
@@ -126,14 +148,21 @@ func main() {
 
 	detectedTZ := wsclient.DetectIANATimezone()
 	q := quota.NewGuard(*dataDir, protocol.LocalLimits{QuotaTimezone: detectedTZ})
-	listenAddr := ":49152"
+	var network wsclient.NetworkSettings
+	if installMode != "docker" {
+		network, err = wsclient.LoadNetwork(*dataDir)
+		if errors.Is(err, os.ErrNotExist) {
+			network = wsclient.NetworkSettings{Listen: 49152, Advertise: 49152}
+		} else if err != nil {
+			log.Printf("[agent] invalid network settings, using outbound only: %v", err)
+			network = wsclient.NetworkSettings{}
+		}
+	}
+	host := ""
 	if ip := net.ParseIP(*listenHost); effectiveDev && ip.IsLoopback() {
-		listenAddr = net.JoinHostPort(ip.String(), "49152")
+		host = ip.String()
 	}
-	if installMode == "docker" {
-		listenAddr = ""
-	}
-	tr := transport.NewEngine(id, q, listenAddr)
+	tr := transport.NewEngineForPort(id, q, host, network.Listen)
 	tr.SetDevMode(effectiveDev)
 	actualPort, err := tr.StartListener()
 	if err != nil {
@@ -141,7 +170,10 @@ func main() {
 		actualPort = 0
 	}
 	defer tr.Close()
-	effAdvPort := actualPort
+	effAdvPort := 0
+	if actualPort > 0 {
+		effAdvPort = network.Advertise
+	}
 	ipStack := wsclient.DetectIPStack()
 	if *managed && installMode == "manual" {
 		installMode = "script"
@@ -156,6 +188,7 @@ func main() {
 
 	cli := wsclient.NewClient(wsclient.Config{
 		ServerURL:          *serverURL,
+		PreferFamily:       network.Family,
 		FluxToken:          key,
 		DataDir:            *dataDir,
 		ListenPort:         actualPort,

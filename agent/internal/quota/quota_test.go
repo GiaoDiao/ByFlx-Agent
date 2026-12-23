@@ -102,6 +102,110 @@ func TestQuotaReservationBootIDRecoveryAndCorruptFailSafe(t *testing.T) {
 	}
 }
 
+func TestBillingPolicyChangeDoesNotRefillQuota(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 31, 17, 0, 0, 0, time.UTC)
+	limits := protocol.LocalLimits{QuotaTimezone: "UTC", MonthlyResetDay: 1, LimitDailyBytes: 100, LimitMonthlyBytes: 100}
+	start := func() *Guard {
+		t.Helper()
+		g := NewGuardWithOptions(dir, protocol.LocalLimits{}, Options{OverheadFactor: 1})
+		g.SetClock(func() time.Time { return now })
+		if err := g.ApplyRemote(limits); err != nil {
+			t.Fatal(err)
+		}
+		return g
+	}
+	g := start()
+	check := func(daily, monthly, reserved uint64) {
+		t.Helper()
+		d, m, _, _, _, q := g.HeartbeatQuota()
+		if d != daily || m != monthly || q.ReservedBytes != reserved {
+			t.Fatalf("at %v %s reset=%d: got %d/%d/%d want %d/%d/%d", now, limits.QuotaTimezone, limits.MonthlyResetDay, d, m, q.ReservedBytes, daily, monthly, reserved)
+		}
+	}
+	g.RecordBytes(80)
+	if err := g.ReserveTask("in-flight", 20); err != nil {
+		t.Fatal(err)
+	}
+	// Tokyo is already in January. Switching calendars is not a real rollover.
+	limits.QuotaTimezone = "Asia/Tokyo"
+	if err := g.ApplyRemote(limits); err != nil {
+		t.Fatal(err)
+	}
+	check(80, 80, 20)
+	if g.AllowTask(1) {
+		t.Fatal("timezone change replenished the budget")
+	}
+	if err := g.SettleTask("in-flight", 10); err != nil {
+		t.Fatal(err)
+	}
+	g = start()
+	check(90, 90, 0)
+	now = time.Date(2027, 1, 10, 0, 0, 0, 0, time.UTC)
+	check(0, 90, 0)
+	g.RecordBytes(10)
+	limits.MonthlyResetDay = 5
+	if err := g.ApplyRemote(limits); err != nil {
+		t.Fatal(err)
+	}
+	check(10, 100, 0)
+	g = start()
+	check(10, 100, 0)
+	if g.AllowTask(1) {
+		t.Fatal("monthly reset setting replenished the budget")
+	}
+	now = time.Date(2027, 2, 4, 14, 59, 59, 0, time.UTC)
+	check(0, 100, 0)
+	now = now.Add(time.Second)
+	check(0, 0, 0)
+}
+
+func TestQuotaNewYearWithReservationAndUnlimitedBudget(t *testing.T) {
+	now := time.Date(2026, 12, 31, 23, 59, 59, 0, time.UTC)
+	g := NewGuardWithOptions(t.TempDir(), protocol.LocalLimits{}, Options{OverheadFactor: 1})
+	g.SetClock(func() time.Time { return now })
+	g.RecordBytes(100)
+	if err := g.ReserveTask("cross-year", 80); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Second)
+	d, m, _, _, exhausted, q := g.HeartbeatQuota()
+	if d != 0 || m != 0 || exhausted || q.ReservedBytes != 80 || !g.AllowTask(1000) {
+		t.Fatalf("new year: %d/%d exhausted=%t snapshot=%+v", d, m, exhausted, q)
+	}
+	for i := 0; i < 2; i++ {
+		if err := g.SettleTask("cross-year", 60); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d, m, _, _, exhausted, q = g.HeartbeatQuota()
+	if d != 60 || m != 60 || exhausted || q.ReservedBytes != 0 {
+		t.Fatalf("after retries: %d/%d exhausted=%t snapshot=%+v", d, m, exhausted, q)
+	}
+}
+
+func TestBillingPolicyWriteFailureKeepsLastAppliedLimits(t *testing.T) {
+	dir := t.TempDir()
+	limits := protocol.LocalLimits{QuotaTimezone: "UTC", MonthlyResetDay: 1, LimitDailyBytes: 100, BandwidthThresholdMbps: 10}
+	g := NewGuardWithOptions(dir, limits, Options{OverheadFactor: 1})
+	now := time.Date(2026, 12, 31, 17, 0, 0, 0, time.UTC)
+	g.SetClock(func() time.Time { return now })
+	g.RecordBytes(90)
+	path := g.filePath
+	g.filePath = filepath.Join(path, "unwritable")
+	if err := g.ApplyRemote(protocol.LocalLimits{QuotaTimezone: "Asia/Tokyo", MonthlyResetDay: 5}); err == nil {
+		t.Fatal("invalid quota path accepted")
+	}
+	if g.AllowTask(1) {
+		t.Fatal("dirty state allowed a transfer")
+	}
+	g.filePath = path
+	d, m, remaining, _, _ := g.Snapshot()
+	if d != 90 || m != 90 || remaining != 10 || g.AllowTask(11) || g.location.String() != "UTC" || g.effective != limits || g.sendLimiter == nil {
+		t.Fatalf("failed config became active after heartbeat: used=%d/%d remaining=%d limits=%+v", d, m, remaining, g.effective)
+	}
+}
+
 func TestManagedLimitsReplaceBudgetAndShareBandwidth(t *testing.T) {
 	g := NewGuardWithOptions(t.TempDir(), protocol.LocalLimits{LimitDailyBytes: 100}, Options{OverheadFactor: 1})
 	if err := g.ReserveTask("first", 90); err != nil {

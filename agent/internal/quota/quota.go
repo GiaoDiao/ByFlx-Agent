@@ -282,6 +282,16 @@ func (g *Guard) billingPeriodKeys(now time.Time) (string, string) {
 // or erasing monthly usage on a day rollover (HD-P0-15).
 func (g *Guard) refreshBucketsLocked(now time.Time) bool {
 	dk, mk := g.billingPeriodKeys(now)
+	if !g.rotateBucketsLocked(dk, mk) {
+		return false
+	}
+	if err := g.saveLocked(); err != nil {
+		log.Printf("[quota] failed to persist rotated quota buckets: %v", err)
+	}
+	return true
+}
+
+func (g *Guard) rotateBucketsLocked(dk, mk string) bool {
 	changed := false
 	if g.state.DayKey == "" {
 		g.state.DayKey = dk
@@ -298,11 +308,6 @@ func (g *Guard) refreshBucketsLocked(now time.Time) bool {
 		g.state.MonthKey = mk
 		g.state.UsedMonthly = 0
 		changed = true
-	}
-	if changed {
-		if err := g.saveLocked(); err != nil {
-			log.Printf("[quota] failed to persist rotated quota buckets: %v", err)
-		}
 	}
 	return changed
 }
@@ -331,23 +336,42 @@ func (g *Guard) ApplyRemote(remote protocol.LocalLimits) error {
 	if g.corrupt {
 		return ErrQuotaCorrupt
 	}
+	nextLocation := g.location
 	if remote.QuotaTimezone != "" {
 		loc, err := time.LoadLocation(remote.QuotaTimezone)
 		if err != nil {
 			return err
 		}
-		g.location = loc
+		nextLocation = loc
 	}
-	old := g.effective
+
+	// Only elapsed time under the previous policy can reset usage. Re-label the
+	// current buckets under the new calendar without spending a second reset.
+	// Keep the high-water mark if the coordinator clock has moved backwards.
+	now := g.now()
+	old, oldLocation, oldState := g.effective, g.location, g.state
+	oldDay, oldMonth := g.billingPeriodKeys(now)
+	g.rotateBucketsLocked(oldDay, oldMonth)
+	g.location = nextLocation
 	g.effective = remote
+	newDay, newMonth := g.billingPeriodKeys(now)
+	if g.state.DayKey == oldDay || newDay > g.state.DayKey {
+		g.state.DayKey = newDay
+	}
+	if g.state.MonthKey == oldMonth || newMonth > g.state.MonthKey {
+		g.state.MonthKey = newMonth
+	}
 	g.state.Limits = remote
 	g.state.QuotaTimezone = g.location.String()
 	g.state.ResetDay = remote.MonthlyResetDay
-	g.refreshBucketsLocked(g.now())
+	if err := g.saveLocked(); err != nil {
+		g.effective, g.location, g.state = old, oldLocation, oldState
+		return err
+	}
 	if old.BandwidthThresholdMbps != remote.BandwidthThresholdMbps {
 		g.rebuildLimiterLocked()
 	}
-	return g.saveLocked()
+	return nil
 }
 
 // AllowTask checks whether a task of totalBytes fits inside remaining daily/monthly/per-task hard limits (including active reservations).

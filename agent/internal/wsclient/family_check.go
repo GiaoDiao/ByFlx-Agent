@@ -24,27 +24,9 @@ func (c *Client) checkFamily(parent context.Context, check protocol.FamilyCheckR
 	if _, err := hex.DecodeString(check.Nonce); err != nil {
 		return
 	}
-	network := "tcp4"
-	if check.Family == 6 {
-		network = "tcp6"
-	}
 	ctx, cancel := context.WithTimeout(parent, 18*time.Second)
 	defer cancel()
-	client := &http.Client{
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		Transport: &http.Transport{
-			Proxy: func(r *http.Request) (*url.URL, error) {
-				proxy, err := http.ProxyFromEnvironment(r)
-				if proxy != nil {
-					return nil, http.ErrNotSupported
-				}
-				return nil, err
-			},
-			DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
-				return (&net.Dialer{Timeout: 6 * time.Second}).DialContext(ctx, network, addr)
-			},
-		},
-	}
+	client := familyClient(check.Family)
 	defer client.CloseIdleConnections()
 	conn, _, err := websocket.Dial(ctx, c.cfg.ServerURL, &websocket.DialOptions{HTTPClient: client})
 	if err != nil {
@@ -68,4 +50,27 @@ func (c *Client) checkFamily(parent context.Context, check protocol.FamilyCheckR
 		// The server closes this proof-only socket once the check finishes.
 		_, _, _ = conn.Read(ctx)
 	}
+}
+
+func familyClient(family int) *http.Client {
+	network := "tcp4"
+	if family == 6 {
+		network = "tcp6"
+	}
+	client := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Transport: &http.Transport{
+			Proxy: func(r *http.Request) (*url.URL, error) {
+				proxy, err := http.ProxyFromEnvironment(r)
+				if proxy != nil {
+					return nil, http.ErrNotSupported
+				}
+				return nil, err
+			},
+			DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+				return (&net.Dialer{Timeout: 6 * time.Second}).DialContext(ctx, network, addr)
+			},
+		},
+	}
+	return client
 }

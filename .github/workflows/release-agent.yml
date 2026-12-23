@@ -49,13 +49,16 @@ jobs:
       - name: Test agent
         working-directory: agent
         run: |
+          # shellcheck disable=SC2016,SC2129
           go vet ./...
           go test -race -count=1 ./...
 
       - name: Check installer scripts syntax
         run: |
+          # shellcheck disable=SC2016,SC2129
           set -euo pipefail
           bash -n scripts/install-agent.sh
+          bash scripts/test-install-agent.sh
           pwsh -NoProfile -Command '
             $tokens = $null
             $errors = $null
@@ -96,6 +99,7 @@ jobs:
           INPUT_PRERELEASE: ${{ inputs.prerelease }}
           GITHUB_REPO: ${{ github.repository }}
         run: |
+          # shellcheck disable=SC2016,SC2129
           set -euo pipefail
           if [[ ! "${GITHUB_REPO}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
             echo "::error::Invalid github.repository format: ${GITHUB_REPO}"
@@ -258,6 +262,7 @@ jobs:
           RELEASE_PUBKEY_1: ${{ vars.AGENT_RELEASE_PUBKEY_1 }}
           RELEASE_PUBKEY_2: ${{ vars.AGENT_RELEASE_PUBKEY_2 }}
         run: |
+          # shellcheck disable=SC2016,SC2129
           set -euo pipefail
           if [[ "${SHOULD_SIGN}" == "true" ]]; then
             PUB1="$(printf '%s' "${RELEASE_PUBKEY_1:-}" | tr -d '[:space:]')"
@@ -345,6 +350,7 @@ jobs:
           GITHUB_REPO: ${{ github.repository }}
           PUBKEY_1: ${{ vars.AGENT_RELEASE_PUBKEY_1 }}
         run: |
+          # shellcheck disable=SC2016,SC2129
           set -euo pipefail
           PUB1="$(printf '%s' "${PUBKEY_1:-}" | tr -d '[:space:]')"
           SIG_STATUS='Offline Ed25519 Signed (`manifest.json.sig` verified)'
