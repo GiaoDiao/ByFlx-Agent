@@ -395,9 +395,10 @@ download_file() {
     return
   fi
   if command -v curl >/dev/null 2>&1; then
-    # Prefer IPv4 for release downloads. This is scoped to the current
-    # request and does not modify host DNS, routes or interfaces. Fall back
-    # to the default address family for IPv6-only hosts.
+    # Prefer IPv4 for release downloads. Some IPv6-only/NAT hosts expose a
+    # private IPv4 CLAT/NAT path that is more reliable than their IPv6 route.
+    # The choice is scoped to this request; never change host DNS, routes or
+    # interfaces. Fall back to the default address family for IPv6-only hosts.
     log "优先使用 IPv4 下载（仅本次请求，不修改宿主机网络）…"
     if curl -4 -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 60 -o "$dest" "$url"; then
       return 0

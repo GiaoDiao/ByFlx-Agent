@@ -309,6 +309,8 @@ try {
     $downloadUrl = "$BaseUrl/$Name"
     $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
     if ($curl) {
+      # Prefer IPv4 for release downloads without changing host networking.
+      # If IPv4 is unavailable, fall back to the default address family.
       Write-Info "优先使用 IPv4 下载（仅本次请求，不修改宿主机网络）…"
       & $curl.Source -4 -fL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 --connect-timeout 15 --max-time 60 -o $Destination $downloadUrl
       if ($LASTEXITCODE -eq 0) { return }
@@ -329,6 +331,7 @@ try {
         Start-Sleep -Seconds $attempt
       }
     }
+    if ($lastError) { throw "下载 $Name 失败，请检查网络和发布版本。" }
     throw "下载 $Name 失败，请检查网络和发布版本。"
   }
   Get-InstallFile $Asset $ZipPath
