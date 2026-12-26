@@ -55,7 +55,8 @@ BIN_PATH="${INSTALL_DIR}/byflx-agent"
 SYMLINK_PATH="/usr/local/bin/byflx-agent"
 SERVICE_NAME="byflx-agent"
 SERVICE_USER="byflx"
-ALLOW_REMOTE_UPGRADE="${ALLOW_REMOTE_UPGRADE:-true}"
+ALLOW_REMOTE_UPGRADE=false
+REMOTE_UPGRADE_CHOICE=ask
 TLS_CERT_FILE="${TLS_CERT_FILE:-}"
 TLS_KEY_FILE="${TLS_KEY_FILE:-}"
 ACTION="install"
@@ -88,7 +89,8 @@ ByFlx Agent · 请从控制台复制新的安装命令。原生覆盖安装会�
   --mirror <https>            GitHub 下载镜像
   --release-pubkey <64-hex>   发布签名验证公钥
   --data-dir <绝对路径>       持久化数据目录
-  --no-remote-upgrade         禁用远程升级
+  --allow-remote-upgrade      明确允许主站下发自动升级任务（原生安装）
+  --no-remote-upgrade         拒绝自动升级（默认），仍可在本机升级
   --docker / --docker-image   使用 Docker Compose / 指定镜像
   --upgrade                   仅升级程序，保留配置和节点数据
   --uninstall                 卸载程序，保留数据
@@ -172,9 +174,12 @@ while [ "$#" -gt 0 ]; do
     --dev)
       reject_flag_val "$opt_name" "$has_eq"
       DEV_MODE="true"; SET_DEV=1; CONFIG_FLAGS_PASSED=1; shift ;;
-    --no-remote-upgrade)
+    --allow-remote-upgrade|--no-remote-upgrade)
       reject_flag_val "$opt_name" "$has_eq"
-      ALLOW_REMOTE_UPGRADE="false"; CONFIG_FLAGS_PASSED=1; shift ;;
+      [ "$REMOTE_UPGRADE_CHOICE" = ask ] || err "请只指定一个自动升级选项。"
+      REMOTE_UPGRADE_CHOICE=false
+      if [ "$opt_name" = --allow-remote-upgrade ]; then REMOTE_UPGRADE_CHOICE=true; fi
+      shift ;;
     --docker)
       reject_flag_val "$opt_name" "$has_eq"
       DOCKER_MODE=true; shift ;;
@@ -195,6 +200,9 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+if [ "$REMOTE_UPGRADE_CHOICE" != ask ] && [ "$ACTION" != install ]; then
+  err "自动升级授权仅在安装时设置；升级保留本机配置。"
+fi
 # Strict input validation to block agent.env / systemd unit injection and unsafe --purge targets (AGENT-08, AGENT-10)
 reject_unsafe_chars() {
   local label="$1" val="$2"
@@ -913,6 +921,37 @@ apply_network() (
   mv -f -- "$tmp" "$DATA_DIR/network.json"
 )
 
+# Only an explicit local yes grants consent. Never inherit the invoking shell's
+# ALLOW_REMOTE_UPGRADE (older installers defaulted it to true).
+choose_remote_upgrade() {
+  local answer
+  ALLOW_REMOTE_UPGRADE=false
+  # Never make a system executable writable by the shared macOS nobody account.
+  if [ "$OS" = darwin ] && [ "$SERVICE_USER" = nobody ]; then
+    if [ "$REMOTE_UPGRADE_CHOICE" = true ]; then err "macOS 共享服务账户不能授权自动升级，请使用本机手动升级。"; fi
+    log "macOS 共享服务账户仅支持本机手动升级：byflx-agent upgrade"
+    return 0
+  fi
+  case "$REMOTE_UPGRADE_CHOICE" in
+    true) ALLOW_REMOTE_UPGRADE=true ;;
+    ask)
+      if [ -t 0 ] && [ "$NON_INTERACTIVE" = false ]; then
+        while IFS= read -r -p "是否允许主站下发自动升级任务？允许后可在用户控制台升级，服务可能重启。[y/N] " answer; do
+          case "$answer" in
+            y|Y|[yY][eE][sS]|是) ALLOW_REMOTE_UPGRADE=true; break ;;
+            ''|n|N|[nN][oO]|否) break ;;
+            *) warn "请输入 y 或 n，直接回车默认不允许。" ;;
+          esac
+        done
+      fi ;;
+  esac
+  if [ "$ALLOW_REMOTE_UPGRADE" = true ]; then
+    log "已允许主站下发自动升级任务。"
+  else
+    log "已关闭自动升级。手动升级命令：byflx-agent upgrade"
+  fi
+}
+
 # Back up only replaceable files, never overwrite identity, quota or receipts.
 native_transaction() (
   local transaction service_file file i
@@ -948,13 +987,17 @@ native_transaction() (
         else rc-service "$SERVICE_NAME" restart; fi || warn "原服务未能自动恢复，请检查日志。"
       fi
     fi
-    rm -f -- "$transaction"/{0,1,2,3,4,5,network,changed,started,running,stopped,data-reset}
+    rm -f -- "$transaction"/{0,1,2,3,4,5,network,upgrade-consent,changed,started,running,stopped,data-reset}
     rm -rf -- "$transaction/old-data"
     rmdir "$transaction"
     exit "$rc"
   }
   trap finish_transaction EXIT
   install_binary
+  # install_binary runs in a subshell. Use the same decision for service
+  # permissions and the installed environment, without prompting twice.
+  ALLOW_REMOTE_UPGRADE=false
+  if [ -f "$transaction/upgrade-consent" ]; then ALLOW_REMOTE_UPGRADE=true; fi
   install_manager
   write_systemd_service
 )
@@ -1136,6 +1179,7 @@ case "$command_name" in
     as_root systemctl "$command_name" "$SERVICE_NAME.service"
     ;;
   upgrade)
+    [ "$(id -u)" = 0 ] || as_root "$MANAGER_PATH" upgrade
     resolve_install_layout
     [ -x "$BIN_PATH" ] || err "找不到 Agent 程序：$BIN_PATH。"
     restart_manager=""
@@ -1146,18 +1190,22 @@ case "$command_name" in
     elif [ -f /etc/init.d/byflx-agent ] && command -v rc-service >/dev/null 2>&1; then
       restart_manager="openrc"
     fi
-    if [ "$(id -u)" -eq 0 ]; then
-      "$BIN_PATH" -upgrade -data-dir "$DATA_DIR" -github-repo "$REPO"
+    # Only the supervisor needs root when the Agent owns the install directory.
+    # Never launch a service-writable executable with elevated privileges.
+    upgrade_args=("$BIN_PATH" -upgrade -data-dir "$DATA_DIR" -github-repo "$REPO")
+    if [ -O "$INSTALL_DIR" ] && [ -O "$BIN_PATH" ] && [ ! -L "$BIN_PATH" ]; then
+      "${upgrade_args[@]}"
+    elif command -v runuser >/dev/null 2>&1; then
+      runuser -u "$SERVICE_USER" -- "${upgrade_args[@]}"
+    elif command -v sudo >/dev/null 2>&1; then
+      sudo -u "$SERVICE_USER" -- "${upgrade_args[@]}"
     else
-      sudo -- "$BIN_PATH" -upgrade -data-dir "$DATA_DIR" -github-repo "$REPO"
+      su -s /bin/sh -c 'exec "$@"' -- "$SERVICE_USER" sh "${upgrade_args[@]}"
     fi
     case "$restart_manager" in
-      systemd)
-        if [ "$(id -u)" -eq 0 ]; then systemctl restart "$SERVICE_NAME.service"; else sudo -- systemctl restart "$SERVICE_NAME.service"; fi ;;
-      launchd)
-        if [ "$(id -u)" -eq 0 ]; then launchctl kickstart -k system/com.byflx.agent; else sudo -- launchctl kickstart -k system/com.byflx.agent; fi ;;
-      openrc)
-        if [ "$(id -u)" -eq 0 ]; then rc-service byflx-agent restart; else sudo -- rc-service byflx-agent restart; fi ;;
+      systemd) systemctl restart "$SERVICE_NAME.service" ;;
+      launchd) launchctl kickstart -k system/com.byflx.agent ;;
+      openrc) rc-service byflx-agent restart ;;
     esac
     ;;
   logs)
@@ -1185,6 +1233,7 @@ MANAGER_EOF
   chmod 0755 "$manager_tmp"
   mv -f -- "$manager_tmp" "$MANAGER_PATH"
   log "管理命令：cd $INSTALL_ROOT && ./agent"
+  if [ "$DOCKER_MODE" = false ]; then log "本机手动升级：byflx-agent upgrade"; fi
 )
 
 run_unprivileged_version_check() {
@@ -1287,6 +1336,8 @@ install_binary() (
   if [ "$ACTION" = install ]; then
     network_wizard "$staged" install > "$transaction/network"
     [ -s "$transaction/network" ] || err "下载的 Agent 不支持网络配置，未替换现有程序。"
+    choose_remote_upgrade
+    if [ "$ALLOW_REMOTE_UPGRADE" = true ]; then touch "$transaction/upgrade-consent"; fi
     for i in 0 1 2 3; do
       file="${files[$i]}"
       [ ! -L "$file" ] || err "不支持符号链接：$file"
@@ -1333,8 +1384,9 @@ keep_native_settings() {
   # previous local policy and certificate paths.
   [ "$ACTION" = upgrade ] || return 0
   installed_remote="$(sed -n 's/^ALLOW_REMOTE_UPGRADE=//p' "$env_file" | tail -n 1)"
-  if [ "$installed_remote" = false ] || [ "$installed_remote" = '"false"' ]; then
-    ALLOW_REMOTE_UPGRADE=false
+  ALLOW_REMOTE_UPGRADE=false
+  if [ "$installed_remote" = true ] && grep -Fxq 'BYFLX_REMOTE_UPGRADE_CONSENT=true' "$env_file"; then
+    ALLOW_REMOTE_UPGRADE=true
   fi
   if [ "$SET_TLS_CERT" = 0 ] && [ -z "$TLS_CERT_FILE" ]; then
     TLS_CERT_FILE="$(sed -n 's/^TLS_CERT_FILE=//p' "$env_file" | tail -n 1)"
@@ -1384,6 +1436,7 @@ write_systemd_service() (
       printf 'INSTALL_MODE=script\n'
       printf 'GITHUB_REPO=%s\n' "$REPO"
       printf 'ALLOW_REMOTE_UPGRADE=%s\n' "$ALLOW_REMOTE_UPGRADE"
+      printf 'BYFLX_REMOTE_UPGRADE_CONSENT=%s\n' "$ALLOW_REMOTE_UPGRADE"
       printf 'TLS_CERT_FILE=%s\n' "$TLS_CERT_FILE"
       printf 'TLS_KEY_FILE=%s\n' "$TLS_KEY_FILE"
     } > "$tmp_env"

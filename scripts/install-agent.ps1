@@ -23,6 +23,7 @@ param(
   [string]$InstallDir = "$env:ProgramData\ByFlx\bin",
   [string]$DataDir = $(if ($env:DATA_DIR) { $env:DATA_DIR } else { "$env:ProgramData\ByFlx\data" }),
   [switch]$Dev,
+  [switch]$AllowRemoteUpgrade,
   [switch]$NoRemoteUpgrade,
   [switch]$Upgrade,
   [switch]$Uninstall,
@@ -30,6 +31,8 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+if ($AllowRemoteUpgrade -and $NoRemoteUpgrade) { throw '请只指定一个自动升级选项。' }
+if ($Upgrade -and ($AllowRemoteUpgrade -or $NoRemoteUpgrade)) { throw '升级保留本机自动升级授权，请勿同时指定授权参数。' }
 # Ensure TLS 1.2+ on Windows PowerShell 5.1 (.NET Framework 4.8 defaults to older TLS on Win10/Server 2016-2019)
 try {
   $tlsProto = [Net.SecurityProtocolType]::Tls12
@@ -262,6 +265,17 @@ $Platform = switch ($HostArch) {
   default { throw "不支持的系统架构：$HostArch。请使用 64 位 Windows。" }
 }
 $Asset = "byflx-agent-$Platform.zip"
+function Get-UpgradeConsent {
+  if ($AllowRemoteUpgrade) { return 'true' }
+  if ($NoRemoteUpgrade -or $NonInteractive -or ![Environment]::UserInteractive -or [Console]::IsInputRedirected) { return 'false' }
+  do {
+    $answer = Read-Host '是否允许主站下发自动升级任务？允许后可在用户控制台升级，服务可能重启。[y/N]'
+    if ($answer -in 'y','yes','是') { return 'true' }
+    if ([string]::IsNullOrWhiteSpace($answer) -or $answer -in 'n','no','否') { return 'false' }
+    Write-Warn '请输入 y 或 n，直接回车默认不允许。'
+  } while ($true)
+}
+
 function Get-NativePorts([string]$Binary, [string]$Mode) {
   $wizardArgs = @('-network-setup', $Mode, '-server', $Server, '-data-dir', $DataDir)
   if ($Dev) { $wizardArgs += '-dev' }
@@ -619,7 +633,12 @@ function Join-ByteArrays([byte[]]$First, [byte[]]$Second) {
   & $Extracted.FullName -version | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "程序自检失败。" }
 
-  if (!$Upgrade) { $Proposed = Get-NativePorts $Extracted.FullName 'install' }
+  if (!$Upgrade) {
+    $Proposed = Get-NativePorts $Extracted.FullName 'install'
+    $AllowRemote = Get-UpgradeConsent
+    if ($AllowRemote -eq 'true') { Write-Info '已允许主站下发自动升级任务。' }
+    else { Write-Info '已关闭自动升级。' }
+  }
   $WasTaskRunning = $false
   $ExistingTaskBeforeUpgrade = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
   if ($ExistingTaskBeforeUpgrade -and $ExistingTaskBeforeUpgrade.State -eq "Running") {
@@ -670,7 +689,7 @@ function Join-ByteArrays([byte[]]$First, [byte[]]$Second) {
     exit 0
   }
 
-  $AllowRemote = if ($NoRemoteUpgrade) { "false" } else { "true" }
+  Write-Info "本机手动升级（管理员 PowerShell）：& '$BinPath' upgrade"
   $StatusFile = Join-Path $DataDir 'status.json'
   Remove-Item -LiteralPath $StatusFile -Force -ErrorAction SilentlyContinue
 
@@ -680,8 +699,8 @@ function Join-ByteArrays([byte[]]$First, [byte[]]$Second) {
     sc.exe delete $LegacyServiceName | Out-Null
   }
 
-  # Lock down InstallDir ACL (read-only for LocalService if -NoRemoteUpgrade)
-  if ($NoRemoteUpgrade) {
+  # LocalService needs write access only after explicit local consent.
+  if ($AllowRemote -ne 'true') {
     icacls $InstallDir /inheritance:r /grant:r "*S-1-5-19:(OI)(CI)RX" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" /Q | Out-Null
   } else {
     icacls $InstallDir /inheritance:r /grant:r "*S-1-5-19:(OI)(CI)M" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" /Q | Out-Null
@@ -701,7 +720,8 @@ function Join-ByteArrays([byte[]]$First, [byte[]]$Second) {
     "-server `"$Server`"",
     "-data-dir $(ConvertTo-QuotedTaskPath $DataDir)",
     "-github-repo `"$Repo`"",
-    "-allow-remote-upgrade=$AllowRemote"
+    "-allow-remote-upgrade=$AllowRemote",
+    "-remote-upgrade-consent=$AllowRemote"
   )
   if (-not [string]::IsNullOrWhiteSpace($TlsCert)) {
     $ArgParts += "-tls-cert $(ConvertTo-QuotedTaskPath $TlsCert)"

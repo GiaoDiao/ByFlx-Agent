@@ -15,7 +15,7 @@ sed -n -e '/^reject_unsafe_chars() {/,/^}/p' -e '/^validate_optional_file_path()
   -e '/^valid_ticket() {/,/^}/p' \
   -e '/^agent_archive_members() {/,/^}/p' \
   -e '/^network_wizard() {/,/^}/p' -e '/^apply_network() (/,/^)/p' \
-  -e '/^native_transaction() (/,/^)/p' \
+  -e '/^choose_remote_upgrade() {/,/^}/p' -e '/^native_transaction() (/,/^)/p' \
   -e '/^write_ticket() (/,/^)/p' -e '/^fix_agent_env_perms() {/,/^}/p' \
   -e '/^keep_native_settings() {/,/^}/p' -e '/^stop_native_for_reinstall() {/,/^}/p' \
   -e '/^write_systemd_service() (/,/^)/p' "$installer" |
@@ -72,6 +72,26 @@ for invalid in '' 'ab1234' 'ab123456' 'ab1234;' "$(printf 'BF%030d' 1)" "$(print
   if valid_ticket "$invalid"; then err 'accepted invalid ticket'; fi
 done
 
+NON_INTERACTIVE=true
+for choice in ask false true; do
+  REMOTE_UPGRADE_CHOICE="$choice" ALLOW_REMOTE_UPGRADE=true
+  choose_remote_upgrade
+  if [ "$choice" = true ]; then [ "$ALLOW_REMOTE_UPGRADE" = true ]; else [ "$ALLOW_REMOTE_UPGRADE" = false ]; fi
+done
+# Exercise the actual read loop with a simulated terminal.
+(
+  source <(sed -n '/^choose_remote_upgrade() {/,/^}/p' "$installer" | sed 's/\[ -t 0 \]/true/')
+  REMOTE_UPGRADE_CHOICE=ask NON_INTERACTIVE=false
+  choose_remote_upgrade <<< ''
+  [ "$ALLOW_REMOTE_UPGRADE" = false ]
+  choose_remote_upgrade <<< 'n'
+  [ "$ALLOW_REMOTE_UPGRADE" = false ]
+  choose_remote_upgrade <<< $'invalid\nY'
+  [ "$ALLOW_REMOTE_UPGRADE" = true ]
+  choose_remote_upgrade </dev/null
+  [ "$ALLOW_REMOTE_UPGRADE" = false ]
+)
+echo 'PASS upgrade consent: unattended, Enter, no, retry, yes, EOF'
 for manager in systemd openrc; do
   mkdir -p "$DATA_DIR" "$CONFIG_DIR"
   echo identity > "$DATA_DIR/fluxnet.key"
@@ -80,6 +100,11 @@ for manager in systemd openrc; do
   echo 'ALLOW_REMOTE_UPGRADE=false' > "$CONFIG_DIR/agent.env"
   echo 'TLS_CERT_FILE=/certs/node.pem' >> "$CONFIG_DIR/agent.env"
   echo 'TLS_KEY_FILE=/certs/node.key' >> "$CONFIG_DIR/agent.env"
+  ACTION=upgrade TLS_CERT_FILE='' TLS_KEY_FILE=''
+  echo 'ALLOW_REMOTE_UPGRADE=true' >> "$CONFIG_DIR/agent.env"
+  keep_native_settings
+  [ "$ALLOW_REMOTE_UPGRADE" = false ] || err 'inherited legacy default'
+  ACTION=install
   previous=''
   for n in 1 2 3 4; do
     TICKET="$(printf 'BF%064d' "$n")"
@@ -88,12 +113,22 @@ for manager in systemd openrc; do
     if [ "$n" = 4 ]; then TICKET='5Q7dCV6'; fi
     valid_ticket "$TICKET" || err 'rejected valid ticket'
     SERVER_URL="wss://edge$n.example/ws/agent"
-    TLS_CERT_FILE='' TLS_KEY_FILE='' ALLOW_REMOTE_UPGRADE=true
+    TLS_CERT_FILE='' TLS_KEY_FILE='' REMOTE_UPGRADE_CHOICE=ask
+    if [ "$n" = 2 ]; then REMOTE_UPGRADE_CHOICE=true; fi
+    choose_remote_upgrade
+    expected="$ALLOW_REMOTE_UPGRADE"
     keep_native_settings
     write_systemd_service
     previous="$TICKET"
     grep -Fxq "SERVER_URL=$SERVER_URL" "$CONFIG_DIR/agent.env"
-    grep -Fxq 'ALLOW_REMOTE_UPGRADE=true' "$CONFIG_DIR/agent.env"
+    grep -Fxq "ALLOW_REMOTE_UPGRADE=$expected" "$CONFIG_DIR/agent.env"
+    grep -Fxq "BYFLX_REMOTE_UPGRADE_CONSENT=$expected" "$CONFIG_DIR/agent.env"
+    if [ "$manager" = systemd ]; then
+      paths="$DATA_DIR"
+      if [ "$expected" = true ]; then paths="$paths $INSTALL_DIR"; fi
+      grep -Fxq "ReadWritePaths=$paths" "$UNIT_PATH"
+    fi
+    ( ACTION=upgrade; ALLOW_REMOTE_UPGRADE=false; keep_native_settings; [ "$ALLOW_REMOTE_UPGRADE" = "$expected" ] )
     grep -Fxq 'TLS_CERT_FILE=' "$CONFIG_DIR/agent.env"
     grep -Fxq 'TLS_KEY_FILE=' "$CONFIG_DIR/agent.env"
     [ "$(cat "$DATA_DIR/fluxnet.key")" = identity ]

@@ -23,10 +23,12 @@ const (
 	CapDuplex          = "duplex"
 	CapHashPathV1      = "hash_path_v1"
 	CapSignedUpgradeV1 = "signed_upgrade_v1"
-	CapConfigAckV1     = "config_ack_v1"
-	CapQuotaSnapshot   = "quota_snapshot_v1"
-	CapTaskReady       = "task_ready_v1"
-	CapFamilyCheck     = "family_check_v1"
+	// Advertised only after explicit local consent; legacy builds defaulted to allow.
+	CapRemoteUpgradeOptIn = "remote_upgrade_opt_in_v1"
+	CapConfigAckV1        = "config_ack_v1"
+	CapQuotaSnapshot      = "quota_snapshot_v1"
+	CapTaskReady          = "task_ready_v1"
+	CapFamilyCheck        = "family_check_v1"
 )
 
 // HasCapability reports whether caps contains target.

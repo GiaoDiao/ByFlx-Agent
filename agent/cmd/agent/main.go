@@ -11,6 +11,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
@@ -47,21 +48,49 @@ func main() {
 		upgradeManifest    = flag.String("upgrade-manifest", "", "Optional explicit GitHub manifest.json URL for -upgrade")
 		upgradeForce       = flag.Bool("upgrade-force", false, "Force reinstall / allow manual downgrade for -upgrade")
 		githubRepo         = flag.String("github-repo", envOr("GITHUB_REPO", DefaultGitHubRepo), "GitHub repo hosting agent releases (owner/repo)")
-		allowRemoteUpgrade = flag.Bool("allow-remote-upgrade", envBool("ALLOW_REMOTE_UPGRADE", true), "Allow remote upgrade_push commands from Coordinator")
+		allowRemoteUpgrade = flag.Bool("allow-remote-upgrade", envBool("ALLOW_REMOTE_UPGRADE", false), "Allow remote upgrade_push commands from Coordinator")
 
-		serverURL     = flag.String("server", envOr("SERVER_URL", "wss://edge.byflx.com/ws/agent"), "Coordinator WSS URL")
-		devMode       = flag.Bool("dev", envBool("DEV_MODE", false), "Enable dev mode (allows ws:// and disables coordinator pubkey pin)")
-		listenHost    = flag.String("listen-host", os.Getenv("LISTEN_HOST"), "Optional reachable host override (dev testing)")
-		advertiseHost = flag.String("advertise-host", os.Getenv("ADVERTISE_HOST"), "Optional public host override")
-		tlsCertFile   = flag.String("tls-cert", os.Getenv("TLS_CERT_FILE"), "Optional custom TLS certificate PEM file (BYOC mode)")
-		tlsKeyFile    = flag.String("tls-key", os.Getenv("TLS_KEY_FILE"), "Optional custom TLS private key PEM file (BYOC mode)")
-		coordProbeIPs = flag.String("coord-probe-ips", os.Getenv("COORD_PROBE_IPS"), "Optional comma-separated Coordinator outbound probe IPs (for CDN/reverse-proxy setups)")
-		dataDir       = flag.String("data-dir", envOr("DATA_DIR", "./data"), "Persistent node identity and quota directory")
-		prepareTicket = flag.Bool("prepare-ticket", false, "Read an installation code from stdin for a Docker volume")
-		managed       = flag.Bool("managed", false, "Wait for explicit service restart after access rejection")
-		geoHint       = flag.String("geo-hint", os.Getenv("GEO_HINT"), "Optional city geo hint for local dev")
+		upgradeConsent = flag.Bool("remote-upgrade-consent", envBool("BYFLX_REMOTE_UPGRADE_CONSENT", false), "Explicit local consent recorded by the native installer")
+		serverURL      = flag.String("server", envOr("SERVER_URL", "wss://edge.byflx.com/ws/agent"), "Coordinator WSS URL")
+		devMode        = flag.Bool("dev", envBool("DEV_MODE", false), "Enable dev mode (allows ws:// and disables coordinator pubkey pin)")
+		listenHost     = flag.String("listen-host", os.Getenv("LISTEN_HOST"), "Optional reachable host override (dev testing)")
+		advertiseHost  = flag.String("advertise-host", os.Getenv("ADVERTISE_HOST"), "Optional public host override")
+		tlsCertFile    = flag.String("tls-cert", os.Getenv("TLS_CERT_FILE"), "Optional custom TLS certificate PEM file (BYOC mode)")
+		tlsKeyFile     = flag.String("tls-key", os.Getenv("TLS_KEY_FILE"), "Optional custom TLS private key PEM file (BYOC mode)")
+		coordProbeIPs  = flag.String("coord-probe-ips", os.Getenv("COORD_PROBE_IPS"), "Optional comma-separated Coordinator outbound probe IPs (for CDN/reverse-proxy setups)")
+		dataDir        = flag.String("data-dir", envOr("DATA_DIR", "./data"), "Persistent node identity and quota directory")
+		prepareTicket  = flag.Bool("prepare-ticket", false, "Read an installation code from stdin for a Docker volume")
+		managed        = flag.Bool("managed", false, "Wait for explicit service restart after access rejection")
+		geoHint        = flag.String("geo-hint", os.Getenv("GEO_HINT"), "Optional city geo hint for local dev")
 	)
-	flag.Parse()
+	// The installed Unix manager knows the service data directory and restarts
+	// the correct supervisor. It calls -upgrade, never this subcommand.
+	if len(os.Args) > 1 && os.Args[1] == "upgrade" {
+		if len(os.Args) != 2 {
+			log.Fatal("用法：byflx-agent upgrade")
+		}
+		exe, err := os.Executable()
+		if err != nil {
+			log.Fatal(err)
+		}
+		if runtime.GOOS != "windows" && exe == "/opt/byflx/bin/byflx-agent" {
+			cmd := exec.Command("/opt/byflx/agent", "upgrade")
+			cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+			if err := cmd.Run(); err != nil {
+				log.Fatalf("本机升级失败：%v", err)
+			}
+			return
+		}
+		if runtime.GOOS == "windows" && os.Getenv("DATA_DIR") == "" && strings.EqualFold(exe, filepath.Join(os.Getenv("ProgramData"), "ByFlx", "bin", "byflx-agent.exe")) {
+			*dataDir = filepath.Join(os.Getenv("ProgramData"), "ByFlx", "data")
+		}
+		*runUpgrade = true
+	} else {
+		flag.Parse()
+	}
+	if flag.NArg() != 0 {
+		log.Fatal("未知参数，请执行 byflx-agent -help")
+	}
 	if *networkSetup != "" {
 		if (*networkSetup != "install" && *networkSetup != "edit" && *networkSetup != "check") || wsclient.ValidateControlServerURL(*serverURL, *devMode) != nil {
 			log.Fatal("安装模式或主站地址无效")
@@ -120,6 +149,9 @@ func main() {
 			log.Fatalf("[upgrade] failed: %v", err)
 		}
 		log.Printf("[upgrade] done: %s", res.Message)
+		if res.Upgraded && runtime.GOOS == "windows" {
+			log.Print("已更新程序，请重启 ByFlxAgent 计划任务或手动重启 Agent。")
+		}
 		return
 	}
 
@@ -178,6 +210,7 @@ func main() {
 	if *managed && installMode == "manual" {
 		installMode = "script"
 	}
+	*allowRemoteUpgrade = remoteUpgradeEnabled(installMode, *allowRemoteUpgrade, *upgradeConsent, len(updater.EmbeddedReleasePubKeys()) > 0)
 	runAsRoot := wsclient.IsRunningAsRoot()
 
 	if runAsRoot {
@@ -339,6 +372,11 @@ func splitCSV(raw string) []string {
 		}
 	}
 	return out
+}
+
+// Older managed installations wrote allow=true by default. That is not consent.
+func remoteUpgradeEnabled(mode string, allowed, consent, signed bool) bool {
+	return allowed && signed && (mode == "manual" || mode == "script" && consent)
 }
 
 func envBool(k string, def bool) bool {

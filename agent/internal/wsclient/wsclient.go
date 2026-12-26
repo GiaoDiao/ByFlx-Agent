@@ -516,7 +516,11 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 	// Gather §5.1 security & endpoint config for first-connect reporting
 	secBytes, secVer := c.id.CurrentEndpointSecret()
 	spkiHex, bindSigHex, tlsNotAfter, tlsMode := c.id.TLSMeta()
-	allowUp := c.cfg.AllowRemoteUpgrade
+	allowUp := c.remoteUpgradeAllowed()
+	capabilities := []string{protocol.CapDuplex, protocol.CapHashPathV1, protocol.CapSignedUpgradeV1, protocol.CapConfigAckV1, protocol.CapQuotaSnapshot, protocol.CapTaskReady, protocol.CapFamilyCheck}
+	if allowUp {
+		capabilities = append(capabilities, protocol.CapRemoteUpgradeOptIn)
+	}
 	c.stateMu.RLock()
 	curListen := c.listenPort
 	curAdv := c.advertisePort
@@ -537,7 +541,7 @@ func (c *Client) runOnceWithStability(ctx context.Context) (fatal bool, stable b
 		Arch:               runtime.GOARCH,
 		InstallMode:        c.cfg.InstallMode,
 		RunAsRoot:          c.cfg.RunAsRoot,
-		Capabilities:       []string{protocol.CapDuplex, protocol.CapHashPathV1, protocol.CapSignedUpgradeV1, protocol.CapConfigAckV1, protocol.CapQuotaSnapshot, protocol.CapTaskReady, protocol.CapFamilyCheck},
+		Capabilities:       capabilities,
 		EndpointSecret:     hex.EncodeToString(secBytes),
 		SecretVersion:      secVer,
 		TLSSPKISHA256:      spkiHex,
@@ -1231,6 +1235,11 @@ func (c *Client) handleTask(ctx, taskCtx context.Context, assign protocol.TaskAs
 	c.enqueuePendingReceipt(payload)
 }
 
+// Local startup policy only: neither config pushes nor Force grant permission.
+func (c *Client) remoteUpgradeAllowed() bool {
+	return c.cfg.AllowRemoteUpgrade && c.cfg.InstallMode != "docker" && len(updater.EmbeddedReleasePubKeys()) > 0
+}
+
 func (c *Client) handleRemoteUpgrade(ctx context.Context, sendCh chan<- []byte, req protocol.UpgradePushPayload) {
 	report := func(stage, msg string) {
 		raw, err := protocol.MarshalEnvelope("upgrade_status", protocol.UpgradeStatusPayload{
@@ -1249,7 +1258,7 @@ func (c *Client) handleRemoteUpgrade(ctx context.Context, sendCh chan<- []byte, 
 		}
 	}
 
-	if !c.cfg.AllowRemoteUpgrade {
+	if !c.remoteUpgradeAllowed() {
 		log.Printf("[agent %s] ignoring remote upgrade_push (disabled by local configuration)", shortID(c.id.NodeID))
 		report("skipped", "remote upgrade disabled by local node configuration")
 		return

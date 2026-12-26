@@ -54,6 +54,12 @@ Agent 通过 P2P 直连进行传输，连接双方的操作系统和网络管理
 
 ## 远程自升级与离线验签 / Remote Self-Upgrade & Verification
 
+原生安装会询问是否允许主站下发自动升级任务，默认不允许。回车、拒绝、输入结束或无人值守均不授权。输入 `y` 或 `是` 才授权。无人值守安装显式选择：Bash 用 `--allow-remote-upgrade` / `--no-remote-upgrade`，PowerShell 用 `-AllowRemoteUpgrade` / `-NoRemoteUpgrade`。授权不会开启定时下载。
+
+- 允许后，节点所有者可在「用户控制台 → 机器详情 → 远程升级」确认下发；平台推送还受用户的升级推送偏好限制。平台配置和强制升级均不能覆盖本机拒绝。
+- 不授权也可手动升级。Linux 在本机运行 `byflx-agent upgrade`（旧版用 `/opt/byflx/agent upgrade`），由管理脚本使用已有数据目录并重启服务。Windows 默认安装在管理员 PowerShell 运行 `& "$env:ProgramData\ByFlx\bin\byflx-agent.exe" upgrade`，成功后重启 ByFlxAgent 计划任务；自定义数据目录应使用 `-upgrade -data-dir <目录>`。Docker 按原方式升级镜像，macOS 共享 nobody 服务账户仅支持本机升级。
+- 升级保留身份和本机授权。旧安装器自动写入的允许值不代表同意；没有明确授权标记、没有内置发布公钥或旧版不支持新授权协议时，不开放远程升级。不要用全新覆盖安装代替手动升级，覆盖会清空原节点数据。
+
 - **内置公钥锚定**：正式版二进制编译时通过 `-ldflags` 固化 `ReleasePubKey1Hex`（以及可选的轮换公钥 `ReleasePubKey2Hex`），并锁定下载仓库为 `GiaoDiao/ByFlx-Agent`。
 - **本地命令行升级**：
   ```bash
