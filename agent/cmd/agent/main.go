@@ -184,9 +184,10 @@ func main() {
 	if installMode != "docker" {
 		network, err = wsclient.LoadNetwork(*dataDir)
 		if errors.Is(err, os.ErrNotExist) {
-			network = wsclient.NetworkSettings{Listen: 49152, Advertise: 49152}
-		} else if err != nil {
-			log.Printf("[agent] invalid network settings, using outbound only: %v", err)
+			network, err = wsclient.InitializeNetwork(*serverURL, *dataDir, *sshPort)
+		}
+		if err != nil {
+			log.Printf("[agent] network settings unavailable, using outbound only: %v", err)
 			network = wsclient.NetworkSettings{}
 		}
 	}

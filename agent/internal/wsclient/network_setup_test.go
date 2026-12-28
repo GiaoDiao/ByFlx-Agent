@@ -31,6 +31,9 @@ func testPort(t *testing.T) int {
 
 func TestInstallWizard(t *testing.T) {
 	port := testPort(t)
+	for port == platformDefaultPort {
+		port = testPort(t)
+	}
 	number := strconv.Itoa(port)
 	policy := protocol.InstallNetwork{Default: port, Min: 1024, Max: 65535, Blocked: []int{3306}}
 	ip4 := routeInfo{4, true, policy}
@@ -69,6 +72,80 @@ func TestInstallWizard(t *testing.T) {
 				t.Fatalf("%+v %v %s", got, err, output.String())
 			}
 		})
+	}
+}
+
+func TestWizardRandomizesBuiltInDefault(t *testing.T) {
+	policy := protocol.InstallNetwork{Default: platformDefaultPort, Min: 1024, Max: 65535, Blocked: []int{65535}}
+	public6 := routeInfo{6, true, policy}
+	nat := routeInfo{4, false, policy}
+	for _, tt := range []struct {
+		name    string
+		v4, v6  routeInfo
+		port    string
+		answers string
+		family  int
+	}{
+		{name: "IPv6", v6: public6},
+		{name: "IPv4 NAT with IPv6", v4: nat, v6: public6, family: 6},
+		{name: "NAT accepts default", v4: nat, answers: "\n"},
+		{name: "unknown auto", port: "auto"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			w := NetworkWizard{Mode: "install", Dir: t.TempDir(), Port: tt.port, SSHPort: 65534, Interactive: tt.answers != "", In: strings.NewReader(tt.answers), Out: &bytes.Buffer{}}
+			got, err := w.choose(tt.v4, tt.v6)
+			if err != nil || got.Listen < 40000 || got.Listen > 65535 || got.Listen == w.SSHPort || got.Listen != got.Advertise || got.Family != tt.family {
+				t.Fatalf("got %+v, err %v", got, err)
+			}
+			if (tt.v4.family != 0 || tt.v6.family != 0) && got.Listen == 65535 {
+				t.Fatal("selected a platform-blocked port")
+			}
+		})
+	}
+}
+
+func TestRandomPortRejectsOccupiedAndSSHPorts(t *testing.T) {
+	occupied, err := net.Listen("tcp", ":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+	port := occupied.Addr().(*net.TCPAddr).Port
+	policy := protocol.InstallNetwork{Min: port, Max: port}
+	if _, err := pickRandomPort(policy, 0); err == nil {
+		t.Fatal("accepted occupied TCP port")
+	}
+	policy.Min = testPort(t)
+	policy.Max = policy.Min
+	if _, err := pickRandomPort(policy, policy.Min); err == nil {
+		t.Fatal("accepted SSH port")
+	}
+	policy.Blocked = []int{policy.Min}
+	if _, err := pickRandomPort(policy, 0); err == nil {
+		t.Fatal("accepted a platform-blocked port")
+	}
+}
+
+func TestRandomPortPrefersRangeBelow49152(t *testing.T) {
+	policy := protocol.InstallNetwork{Min: 1024, Max: 49000}
+	for range 5 {
+		got, err := pickRandomPort(policy, 0)
+		if err != nil || got.Listen < 40000 || got.Listen > policy.Max {
+			t.Fatalf("got %+v, err %v", got, err)
+		}
+	}
+}
+
+func TestInitializeNetworkPersistsDefault(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler())
+	defer srv.Close()
+	dir := t.TempDir()
+	got, err := InitializeNetwork("ws"+strings.TrimPrefix(srv.URL, "http")+"/ws/agent", dir, 0)
+	if err != nil || got.Listen < 40000 || got.Listen > 65535 || got.Listen != got.Advertise {
+		t.Fatalf("got %+v, err %v", got, err)
+	}
+	if saved, err := LoadNetwork(dir); err != nil || saved != got {
+		t.Fatalf("saved %+v, err %v", saved, err)
 	}
 }
 

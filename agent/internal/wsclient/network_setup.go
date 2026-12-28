@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -21,6 +22,11 @@ import (
 
 	"fluxnet/agent/internal/transport"
 	"fluxnet/pkg/protocol"
+)
+
+const (
+	platformDefaultPort = 49152
+	preferredPortMin    = 40000
 )
 
 // Only native installations use this file. Zero is an explicit outbound-only
@@ -62,6 +68,17 @@ func (n NetworkSettings) save(dir string) error {
 		return err
 	}
 	return os.Rename(f.Name(), filepath.Join(dir, "network.json"))
+}
+
+// InitializeNetwork selects and saves a port when a native Agent starts without
+// network.json. The saved port is reused on subsequent starts.
+func InitializeNetwork(server, dir string, sshPort int) (NetworkSettings, error) {
+	w := NetworkWizard{Mode: "startup", Port: "auto", Server: server, Dir: dir, SSHPort: sshPort, Out: io.Discard}
+	n, err := w.Run()
+	if err == nil {
+		err = n.save(dir)
+	}
+	return n, err
 }
 
 type routeInfo struct {
@@ -158,6 +175,35 @@ func parsePorts(input string, p protocol.InstallNetwork, ssh int) (NetworkSettin
 	return n, nil
 }
 
+func checkLocalPort(port int, status StatusSnapshot) error {
+	if port == 0 || status.Online && status.ListenPort == port && time.Since(status.UpdatedAt) < 90*time.Second {
+		return nil
+	}
+	ln, err := net.Listen("tcp", ":"+strconv.Itoa(port))
+	if err != nil {
+		return fmt.Errorf("本机 TCP %d 已占用或无法监听，请更换端口", port)
+	}
+	_ = ln.Close()
+	return nil
+}
+
+func pickRandomPort(p protocol.InstallNetwork, ssh int) (NetworkSettings, error) {
+	// Try the preferred range before lower ports allowed by policy.
+	for _, span := range [][2]int{{max(p.Min, preferredPortMin), p.Max}, {p.Min, min(p.Max, preferredPortMin-1)}} {
+		first, last := span[0], span[1]
+		for _, offset := range rand.Perm(max(0, last-first+1)) {
+			port := first + offset
+			if port == ssh || slices.Contains(p.Blocked, port) {
+				continue
+			}
+			if checkLocalPort(port, StatusSnapshot{}) == nil {
+				return NetworkSettings{Listen: port, Advertise: port}, nil
+			}
+		}
+	}
+	return NetworkSettings{}, errors.New("无法随机选择可用 TCP 端口，请手动指定端口或使用 0 仅出站")
+}
+
 type NetworkWizard struct {
 	Mode, Port, Dir, Server string
 	SSHPort                 int
@@ -182,7 +228,7 @@ func (w NetworkWizard) choose(v4, v6 routeInfo) (NetworkSettings, error) {
 	switch {
 	case route.family == 0:
 		fmt.Fprintln(w.Out, "无法确认网络环境，将使用本地默认值，最终以主站入站验证为准。")
-		p = protocol.InstallNetwork{Min: 1024, Max: 65535, Default: 49152}
+		p = protocol.InstallNetwork{Min: 1024, Max: 65535, Default: platformDefaultPort}
 	case v4.direct && v6.direct:
 		fmt.Fprintln(w.Out, "网络环境：公网 IPv4 + IPv6")
 	case v6.direct && v4.family == 4:
@@ -192,7 +238,12 @@ func (w NetworkWizard) choose(v4, v6 routeInfo) (NetworkSettings, error) {
 	default:
 		fmt.Fprintln(w.Out, "网络环境：疑似 NAT（本机地址与出口地址不同）")
 	}
-	fmt.Fprintf(w.Out, "平台默认 TCP 端口：%d\n", p.Default)
+	randomDefault := p.Default == platformDefaultPort
+	if randomDefault {
+		fmt.Fprintln(w.Out, "默认 TCP 端口：随机选择可用端口")
+	} else {
+		fmt.Fprintf(w.Out, "平台默认 TCP 端口：%d\n", p.Default)
+	}
 	if w.Mode == "check" {
 		return zero, nil
 	}
@@ -209,6 +260,12 @@ func (w NetworkWizard) choose(v4, v6 routeInfo) (NetworkSettings, error) {
 	_ = json.Unmarshal(raw, &status)
 	if w.Mode != "install" && status.PortManaged {
 		fmt.Fprintln(w.Out, "该节点的端口由控制台托管，主站配置优先。")
+		if w.Mode == "startup" {
+			n := NetworkSettings{Listen: status.ListenPort, Advertise: status.AdvertisePort}
+			if n.valid() {
+				return n, nil
+			}
+		}
 		if w.Mode == "edit" || w.Port != "" {
 			return zero, errors.New("请从控制台修改端口")
 		}
@@ -275,36 +332,33 @@ func (w NetworkWizard) choose(v4, v6 routeInfo) (NetworkSettings, error) {
 		err = os.ErrNotExist
 	}
 	automatic := input == "auto" || input == "" && w.Mode == "install" && route.direct
-	if automatic {
-		input = strconv.Itoa(p.Default)
-	}
 	for {
-		if input == "" {
+		if input == "" && !automatic {
 			if !w.Interactive {
 				return zero, errors.New("无交互终端，请指定 --port（Windows: -Port）：映射端口、0 或 auto")
 			}
 			fmt.Fprintln(w.Out, "请输入服务商分配的 TCP 端口，不要填写 SSH 端口。\n  45871        内外端口相同\n  45871:30000  公网端口:本机端口\n  0            无映射，仅出站")
-			prompt := "请输入端口："
-			// A blank line always accepts the platform default, including NAT.
-			allowDefault := true
-			prompt = fmt.Sprintf("端口（回车使用默认端口 %d）：", p.Default)
+			prompt := fmt.Sprintf("端口（回车使用默认端口 %d）：", p.Default)
+			if randomDefault {
+				prompt = "端口（回车随机选择可用端口）："
+			}
 			input, err = ask(prompt)
 			if err != nil {
 				return zero, err
 			}
-			automatic = input == "" && allowDefault
+			automatic = input == ""
+		}
+		var n NetworkSettings
+		var e error
+		if automatic && randomDefault {
+			n, e = pickRandomPort(p, w.SSHPort)
+		} else {
 			if automatic {
 				input = strconv.Itoa(p.Default)
 			}
-		}
-		n, e := parsePorts(input, p, w.SSHPort)
-		ownListener := status.Online && status.ListenPort == n.Listen && time.Since(status.UpdatedAt) < 90*time.Second
-		if e == nil && n.Listen > 0 && !ownListener {
-			ln, bindErr := net.Listen("tcp", ":"+strconv.Itoa(n.Listen))
-			if bindErr != nil {
-				e = fmt.Errorf("本机 TCP %d 已占用或无法监听，请更换端口", n.Listen)
-			} else {
-				_ = ln.Close()
+			n, e = parsePorts(input, p, w.SSHPort)
+			if e == nil {
+				e = checkLocalPort(n.Listen, status)
 			}
 		}
 		if e == nil {
@@ -322,5 +376,6 @@ func (w NetworkWizard) choose(v4, v6 routeInfo) (NetworkSettings, error) {
 		}
 		fmt.Fprintln(w.Out, e)
 		input = ""
+		automatic = false
 	}
 }
